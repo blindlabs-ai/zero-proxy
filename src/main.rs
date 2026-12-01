@@ -53,16 +53,45 @@ fn main() -> ExitCode {
     if let Some(http_addr) = server.http_local_addr() {
         eprintln!("  http acme+redirect listener on {}", http_addr);
     }
+    if let Some(admin_addr) = server.admin_local_addr() {
+        eprintln!("  admin /healthz /readyz /metrics listener on {}", admin_addr);
+    }
+    eprintln!(
+        "  lb_strategy={}, connect={}ms, ttfb={}ms, stream_idle={}ms, max_req={}ms, keepalive={}ms/{}reqs",
+        cfg.lb_strategy.as_str(),
+        cfg.upstream_connect_timeout_ms,
+        cfg.upstream_timeout_ms,
+        cfg.stream_idle_timeout_ms,
+        cfg.max_request_duration_ms,
+        cfg.keepalive_idle_ms,
+        cfg.keepalive_max_requests
+    );
     for route in &cfg.routes {
         let kind = if route.strip_prefix {
             "route"
         } else {
             "route_preserve"
         };
-        if let Some(ref host) = route.host {
-            eprintln!("  {} {} {} -> {}", kind, host, route.prefix, route.upstream);
+        let pool_desc: Vec<String> = route
+            .upstreams
+            .iter()
+            .map(|(addr, w)| {
+                if *w == 1 {
+                    addr.to_string()
+                } else {
+                    format!("{}@{}", addr, w)
+                }
+            })
+            .collect();
+        let target_str = if pool_desc.is_empty() {
+            route.upstream.to_string()
         } else {
-            eprintln!("  {} {} -> {}", kind, route.prefix, route.upstream);
+            pool_desc.join(",")
+        };
+        if let Some(ref host) = route.host {
+            eprintln!("  {} {} {} -> {}", kind, host, route.prefix, target_str);
+        } else {
+            eprintln!("  {} {} -> {}", kind, route.prefix, target_str);
         }
     }
     for st in &cfg.static_routes {
@@ -81,6 +110,12 @@ fn main() -> ExitCode {
         } else {
             eprintln!("  path_redirect {} -> {}", predir.from, predir.to);
         }
+    }
+    if let Some(ref dir) = cfg.include_dir {
+        eprintln!("  include_dir: {}", dir.display());
+    }
+    for hrl in &cfg.host_rate_limits {
+        eprintln!("  host_rps {}={}:{}", hrl.host, hrl.rps, hrl.burst);
     }
     if !cfg.acme_domains.is_empty() {
         eprintln!(

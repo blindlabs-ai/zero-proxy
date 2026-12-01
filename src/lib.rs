@@ -14,6 +14,7 @@ pub mod config;
 pub mod error;
 #[forbid(unsafe_code)]
 pub mod http;
+pub mod lb;
 #[forbid(unsafe_code)]
 pub mod proxy;
 pub use acme::AcmeChallengeStore;
@@ -22,6 +23,10 @@ pub use config::{
     TlsMinVersion,
 };
 pub use error::ProxyError;
+pub use lb::{
+    is_retry_safe, spawn_health_probes, BackendLease, BackendStats, BulkheadGuard,
+    HealthCheckConfig, LbStrategy, RouteBulkhead, UpstreamPool, UpstreamPoolConfig, UpstreamTarget,
+};
 pub use proxy::{ProxyHandle, ProxyServer, ProxyStats, StatsSnapshot};
-pub use ratelimit::{ConnGuard, IpConnLimiter, RateLimiter};
+pub use ratelimit::{ConnGuard, IpConnLimiter, RateLimiter, TrustedProxyNet};
 pub use tls::{LeafCertIntegrity, TlsCertStore, TlsClientStream};

@@ -46,14 +46,63 @@ impl<'a> ParsedRequest<'a> {
         &self.headers[..self.header_count]
     }
 
+    /// Returns the first header value matching `name` (case-insensitive), if valid UTF-8.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        lookup_header(self.headers(), name)
+    }
+
     /// Returns the `Host` header value if present and valid ASCII.
     pub fn host(&self) -> Option<&'a str> {
+        self.header("host")
+    }
+
+    /// Returns true if the client explicitly requested `Connection: keep-alive`,
+    /// did not include `Connection: close`, and is not requesting a WebSocket upgrade.
+    ///
+    /// Requiring an explicit `keep-alive` token preserves backwards compatibility
+    /// with existing single-request clients that omit `Connection` and read to EOF.
+    pub fn client_wants_keep_alive(&self) -> bool {
+        if self.is_websocket_upgrade() {
+            return false;
+        }
+        let mut wants = false;
         for hv in self.headers() {
-            if hv.name.eq_ignore_ascii_case(b"host") {
-                return std::str::from_utf8(hv.value).ok();
+            if hv.name.eq_ignore_ascii_case(b"connection") {
+                for token in hv.value.split(|&b| b == b',') {
+                    let tok = trim_ows(token);
+                    if tok.eq_ignore_ascii_case(b"close") {
+                        return false;
+                    }
+                    if tok.eq_ignore_ascii_case(b"keep-alive") {
+                        wants = true;
+                    }
+                }
             }
         }
-        None
+        wants
+    }
+
+    /// Returns true for valid HTTP/1.1 `GET` WebSocket upgrade handshakes.
+    pub fn is_websocket_upgrade(&self) -> bool {
+        self.version_minor == 1
+            && self.method.eq_ignore_ascii_case("GET")
+            && has_header_token(self.headers(), b"connection", b"upgrade")
+            && has_header_token(self.headers(), b"upgrade", b"websocket")
+    }
+
+    /// Returns true for strictly safe HTTP methods (`GET`, `HEAD`, `OPTIONS`)
+    /// eligible for upstream failover retry when zero response bytes were sent.
+    pub fn is_safe_method(&self) -> bool {
+        self.method.eq_ignore_ascii_case("GET")
+            || self.method.eq_ignore_ascii_case("HEAD")
+            || self.method.eq_ignore_ascii_case("OPTIONS")
+    }
+
+    /// Returns true for RFC 9110 idempotent HTTP methods (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`).
+    pub fn is_idempotent(&self) -> bool {
+        self.is_safe_method()
+            || self.method.eq_ignore_ascii_case("PUT")
+            || self.method.eq_ignore_ascii_case("DELETE")
     }
 }
 
@@ -75,12 +124,37 @@ impl<'a> ParsedResponse<'a> {
         &self.headers[..self.header_count]
     }
 
+    /// Returns the first header value matching `name` (case-insensitive), if valid UTF-8.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        lookup_header(self.headers(), name)
+    }
+
     /// Returns true if HTTP/1.1 forbids a message body for this response.
     pub fn has_no_body(&self, is_head_request: bool) -> bool {
         is_head_request
             || (100..200).contains(&self.status_code)
             || self.status_code == 204
             || self.status_code == 304
+    }
+
+    /// Returns true when the response `Content-Type` media-type is `text/event-stream`.
+    pub fn is_sse(&self) -> bool {
+        let Some(ct) = self.header("content-type") else {
+            return false;
+        };
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        media_type.eq_ignore_ascii_case("text/event-stream")
+    }
+
+    /// Returns true when the upstream response status is `101 Switching Protocols`.
+    pub fn is_switching_protocols(&self) -> bool {
+        self.status_code == 101
+    }
+
+    /// Returns true if the response framing supports keeping the client connection open
+    /// (bodyless, explicit `Content-Length`, or chunked transfer-encoding -- never EOF-delimited).
+    pub fn supports_keep_alive(&self, is_head_request: bool) -> bool {
+        self.has_no_body(is_head_request) || self.content_length.is_some() || self.is_chunked
     }
 }
 
@@ -265,6 +339,16 @@ pub fn parse_response_head<'a>(
     })
 }
 
+/// Options controlling forwarded upstream request head serialization.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardRequestOptions<'a> {
+    pub is_tls: bool,
+    pub blindbind_key_sha256: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub preserve_upgrade: bool,
+    pub keep_alive: bool,
+}
+
 /// Formats the rewritten upstream HTTP/1.1 request head into `out` with zero heap allocation.
 ///
 /// Strips hop-by-hop headers, appends `client_ip` to `X-Forwarded-For`, sets
@@ -299,7 +383,32 @@ pub fn write_forwarded_request_head_blindbind(
     is_tls: bool,
     blindbind_key_sha256: Option<&str>,
 ) -> Result<usize, ProxyError> {
+    write_forwarded_request_head_ext(
+        out,
+        req,
+        route,
+        client_ip,
+        ForwardRequestOptions {
+            is_tls,
+            blindbind_key_sha256,
+            request_id: None,
+            preserve_upgrade: false,
+            keep_alive: false,
+        },
+    )
+}
+
+/// Formats the rewritten upstream HTTP/1.1 request head with full extension options
+/// (`X-Request-Id`, WebSocket `Upgrade` passthrough, and `Connection: keep-alive` vs `close`).
+pub fn write_forwarded_request_head_ext(
+    out: &mut [u8],
+    req: &ParsedRequest<'_>,
+    route: RouteMatch<'_>,
+    client_ip: IpAddr,
+    opts: ForwardRequestOptions<'_>,
+) -> Result<usize, ProxyError> {
     let mut cursor = io::Cursor::new(out);
+    let preserve_upgrade = opts.preserve_upgrade && req.is_websocket_upgrade();
 
     write_slice(&mut cursor, req.method.as_bytes())?;
     write_slice(&mut cursor, b" ")?;
@@ -311,11 +420,15 @@ pub fn write_forwarded_request_head_blindbind(
 
     let mut has_xff = false;
     for hv in req.headers() {
-        if is_hop_by_hop_request(hv.name, req.is_chunked)
-            || is_named_in_connection(req.headers(), hv.name)
+        let keep_upgrade_hdr = preserve_upgrade && hv.name.eq_ignore_ascii_case(b"upgrade");
+        let strip_hop = !keep_upgrade_hdr
+            && (is_hop_by_hop_request(hv.name, req.is_chunked)
+                || is_named_in_connection(req.headers(), hv.name));
+        if strip_hop
             || hv.name.eq_ignore_ascii_case(b"x-forwarded-proto")
             || hv.name.eq_ignore_ascii_case(b"x-real-ip")
             || is_reserved_blindbind_header(hv.name)
+            || (opts.request_id.is_some() && hv.name.eq_ignore_ascii_case(b"x-request-id"))
         {
             continue;
         }
@@ -347,18 +460,32 @@ pub fn write_forwarded_request_head_blindbind(
     }
     write!(cursor, "{}\r\n", client_ip).map_err(|_| ProxyError::HeadersTooLarge)?;
     write!(cursor, "X-Real-IP: {}\r\n", client_ip).map_err(|_| ProxyError::HeadersTooLarge)?;
-    if is_tls {
+    if opts.is_tls {
         write_slice(&mut cursor, b"X-Forwarded-Proto: https\r\n")?;
     } else {
         write_slice(&mut cursor, b"X-Forwarded-Proto: http\r\n")?;
     }
-    if let Some(key_sha256) = blindbind_key_sha256 {
+    if let Some(key_sha256) = opts.blindbind_key_sha256 {
         write_slice(&mut cursor, b"X-BlindBind-Verified: 1\r\n")?;
         write_slice(&mut cursor, b"X-BlindBind-Key-Sha256: ")?;
         write_slice(&mut cursor, key_sha256.as_bytes())?;
         write_slice(&mut cursor, b"\r\n")?;
     }
-    write_slice(&mut cursor, b"Connection: close\r\n\r\n")?;
+    if let Some(req_id) = opts.request_id {
+        if !is_safe_request_id(req_id) {
+            return Err(ProxyError::BadRequest("invalid request id\n"));
+        }
+        write_slice(&mut cursor, b"X-Request-Id: ")?;
+        write_slice(&mut cursor, req_id.as_bytes())?;
+        write_slice(&mut cursor, b"\r\n")?;
+    }
+    if preserve_upgrade {
+        write_slice(&mut cursor, b"Connection: Upgrade\r\n\r\n")?;
+    } else if opts.keep_alive {
+        write_slice(&mut cursor, b"Connection: keep-alive\r\n\r\n")?;
+    } else {
+        write_slice(&mut cursor, b"Connection: close\r\n\r\n")?;
+    }
 
     Ok(cursor.position() as usize)
 }
@@ -455,6 +582,17 @@ pub fn write_acme_challenge_response<W: Write>(
     Ok(n)
 }
 
+/// Options controlling static asset response head serialization.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StaticResponseOptions<'a> {
+    pub content_digest_b64: Option<&'a str>,
+    pub csp: Option<&'a str>,
+    pub etag: Option<&'a str>,
+    pub is_tls: bool,
+    pub allow_cors: bool,
+    pub keep_alive: bool,
+}
+
 /// Formats an HTTP/1.1 `200 OK` static file response header block into `out`.
 pub fn write_static_response_head(
     out: &mut [u8],
@@ -497,6 +635,29 @@ pub fn write_static_response_head_cors(
     is_tls: bool,
     allow_cors: bool,
 ) -> Result<usize, ProxyError> {
+    write_static_response_head_cached(
+        out,
+        content_type,
+        content_len,
+        StaticResponseOptions {
+            content_digest_b64,
+            csp,
+            etag: None,
+            is_tls,
+            allow_cors,
+            keep_alive: false,
+        },
+    )
+}
+
+/// Formats an HTTP/1.1 `200 OK` static file response header block with optional `ETag`
+/// and configurable `Connection: keep-alive` vs `close`.
+pub fn write_static_response_head_cached(
+    out: &mut [u8],
+    content_type: &str,
+    content_len: u64,
+    opts: StaticResponseOptions<'_>,
+) -> Result<usize, ProxyError> {
     let mut cursor = io::Cursor::new(out);
     write!(
         cursor,
@@ -506,26 +667,69 @@ pub fn write_static_response_head_cors(
         content_type, content_len
     )
     .map_err(|_| ProxyError::HeadersTooLarge)?;
-    if let Some(digest_b64) = content_digest_b64 {
+    if let Some(digest_b64) = opts.content_digest_b64 {
         write!(cursor, "Content-Digest: sha-256=:{digest_b64}:\r\n")
             .map_err(|_| ProxyError::HeadersTooLarge)?;
     }
-    if let Some(policy) = csp {
+    if let Some(etag) = opts.etag {
+        if !is_safe_vchar(etag) {
+            return Err(ProxyError::BadRequest("invalid ETag header\n"));
+        }
+        write!(cursor, "ETag: {etag}\r\n").map_err(|_| ProxyError::HeadersTooLarge)?;
+    }
+    if let Some(policy) = opts.csp {
         write!(cursor, "Content-Security-Policy: {policy}\r\n")
             .map_err(|_| ProxyError::HeadersTooLarge)?;
     }
+    write_static_tail(&mut cursor, opts.is_tls, opts.allow_cors, opts.keep_alive)?;
+    Ok(cursor.position() as usize)
+}
+
+/// Formats an HTTP/1.1 `304 Not Modified` response head with `ETag`, security headers,
+/// and configurable `Connection: keep-alive` vs `close`.
+pub fn write_not_modified_response(
+    out: &mut [u8],
+    etag: &str,
+    is_tls: bool,
+    allow_cors: bool,
+    keep_alive: bool,
+) -> Result<usize, ProxyError> {
+    if !is_safe_vchar(etag) {
+        return Err(ProxyError::BadRequest("invalid ETag header\n"));
+    }
+    let mut cursor = io::Cursor::new(out);
+    write!(
+        cursor,
+        "HTTP/1.1 304 Not Modified\r\n\
+         ETag: {etag}\r\n"
+    )
+    .map_err(|_| ProxyError::HeadersTooLarge)?;
+    write_static_tail(&mut cursor, is_tls, allow_cors, keep_alive)?;
+    Ok(cursor.position() as usize)
+}
+
+fn write_static_tail(
+    cursor: &mut io::Cursor<&mut [u8]>,
+    is_tls: bool,
+    allow_cors: bool,
+    keep_alive: bool,
+) -> Result<(), ProxyError> {
     if allow_cors {
-        write_slice(&mut cursor, b"Access-Control-Allow-Origin: *\r\n")?;
+        write_slice(cursor, b"Access-Control-Allow-Origin: *\r\n")?;
     }
     if is_tls {
-        write_slice(&mut cursor, HSTS_HEADER_LINE.as_bytes())?;
+        write_slice(cursor, HSTS_HEADER_LINE.as_bytes())?;
     }
-    write_slice(&mut cursor, b"X-Content-Type-Options: nosniff\r\n")?;
-    write_slice(&mut cursor, b"X-Frame-Options: DENY\r\n")?;
-    write_slice(&mut cursor, b"Referrer-Policy: no-referrer\r\n")?;
-    write_slice(&mut cursor, PERMISSIONS_POLICY_HEADER_LINE.as_bytes())?;
-    write_slice(&mut cursor, b"Connection: close\r\n\r\n")?;
-    Ok(cursor.position() as usize)
+    write_slice(cursor, b"X-Content-Type-Options: nosniff\r\n")?;
+    write_slice(cursor, b"X-Frame-Options: DENY\r\n")?;
+    write_slice(cursor, b"Referrer-Policy: no-referrer\r\n")?;
+    write_slice(cursor, PERMISSIONS_POLICY_HEADER_LINE.as_bytes())?;
+    if keep_alive {
+        write_slice(cursor, b"Connection: keep-alive\r\n\r\n")?;
+    } else {
+        write_slice(cursor, b"Connection: close\r\n\r\n")?;
+    }
+    Ok(())
 }
 
 /// Formats an HTTP/1.1 `200 OK` response header block for `/.well-known/edge-integrity.json`.
@@ -591,6 +795,16 @@ pub fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Options controlling forwarded client response head serialization.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForwardResponseOptions<'a> {
+    pub is_tls: bool,
+    pub permissions_policy: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub preserve_upgrade: bool,
+    pub keep_alive: bool,
+}
+
 /// Formats the sanitized client HTTP/1.1 response head into `out` with zero heap allocation.
 ///
 /// Strips hop-by-hop headers and enforces canonical `X-Content-Type-Options: nosniff`,
@@ -620,15 +834,40 @@ pub fn write_forwarded_response_head_with_policy(
     is_tls: bool,
     permissions_policy: Option<&str>,
 ) -> Result<usize, ProxyError> {
+    write_forwarded_response_head_ext(
+        out,
+        resp,
+        ForwardResponseOptions {
+            is_tls,
+            permissions_policy,
+            request_id: None,
+            preserve_upgrade: false,
+            keep_alive: false,
+        },
+    )
+}
+
+/// Formats the sanitized client HTTP/1.1 response head with full extension options
+/// (`X-Request-Id`, `101` `Upgrade` passthrough, and `Connection: keep-alive` vs `close`).
+pub fn write_forwarded_response_head_ext(
+    out: &mut [u8],
+    resp: &ParsedResponse<'_>,
+    opts: ForwardResponseOptions<'_>,
+) -> Result<usize, ProxyError> {
     let mut cursor = io::Cursor::new(out);
+    let preserve_upgrade = opts.preserve_upgrade && resp.is_switching_protocols();
 
     write!(cursor, "HTTP/1.1 {} {}\r\n", resp.status_code, resp.reason)
         .map_err(|_| ProxyError::UpstreamUnavailable)?;
 
     for hv in resp.headers() {
-        if is_hop_by_hop_response(hv.name, resp.is_chunked)
-            || is_named_in_connection(resp.headers(), hv.name)
+        let keep_upgrade_hdr = preserve_upgrade && hv.name.eq_ignore_ascii_case(b"upgrade");
+        let strip_hop = !keep_upgrade_hdr
+            && (is_hop_by_hop_response(hv.name, resp.is_chunked)
+                || is_named_in_connection(resp.headers(), hv.name));
+        if strip_hop
             || is_managed_security_header(hv.name)
+            || (opts.request_id.is_some() && hv.name.eq_ignore_ascii_case(b"x-request-id"))
         {
             continue;
         }
@@ -638,7 +877,7 @@ pub fn write_forwarded_response_head_with_policy(
         write_slice(&mut cursor, b"\r\n").map_err(|_| ProxyError::UpstreamUnavailable)?;
     }
 
-    if is_tls {
+    if opts.is_tls {
         write_slice(&mut cursor, HSTS_HEADER_LINE.as_bytes())
             .map_err(|_| ProxyError::UpstreamUnavailable)?;
     }
@@ -648,17 +887,66 @@ pub fn write_forwarded_response_head_with_policy(
         .map_err(|_| ProxyError::UpstreamUnavailable)?;
     write_slice(&mut cursor, b"Referrer-Policy: no-referrer\r\n")
         .map_err(|_| ProxyError::UpstreamUnavailable)?;
-    if let Some(policy) = permissions_policy {
+    if let Some(policy) = opts.permissions_policy {
         write!(cursor, "Permissions-Policy: {policy}\r\n")
             .map_err(|_| ProxyError::UpstreamUnavailable)?;
     } else {
         write_slice(&mut cursor, PERMISSIONS_POLICY_HEADER_LINE.as_bytes())
             .map_err(|_| ProxyError::UpstreamUnavailable)?;
     }
-    write_slice(&mut cursor, b"Connection: close\r\n\r\n")
-        .map_err(|_| ProxyError::UpstreamUnavailable)?;
+    if let Some(req_id) = opts.request_id {
+        if !is_safe_request_id(req_id) {
+            return Err(ProxyError::UpstreamUnavailable);
+        }
+        write_slice(&mut cursor, b"X-Request-Id: ")
+            .map_err(|_| ProxyError::UpstreamUnavailable)?;
+        write_slice(&mut cursor, req_id.as_bytes())
+            .map_err(|_| ProxyError::UpstreamUnavailable)?;
+        write_slice(&mut cursor, b"\r\n").map_err(|_| ProxyError::UpstreamUnavailable)?;
+    }
+    if preserve_upgrade {
+        write_slice(&mut cursor, b"Connection: Upgrade\r\n\r\n")
+            .map_err(|_| ProxyError::UpstreamUnavailable)?;
+    } else if opts.keep_alive {
+        write_slice(&mut cursor, b"Connection: keep-alive\r\n\r\n")
+            .map_err(|_| ProxyError::UpstreamUnavailable)?;
+    } else {
+        write_slice(&mut cursor, b"Connection: close\r\n\r\n")
+            .map_err(|_| ProxyError::UpstreamUnavailable)?;
+    }
 
     Ok(cursor.position() as usize)
+}
+
+fn lookup_header<'a>(headers: &[HeaderView<'a>], name: &str) -> Option<&'a str> {
+    for hv in headers {
+        if hv.name.eq_ignore_ascii_case(name.as_bytes()) {
+            return std::str::from_utf8(hv.value).ok();
+        }
+    }
+    None
+}
+
+fn has_header_token(headers: &[HeaderView<'_>], header_name: &[u8], expected: &[u8]) -> bool {
+    for hv in headers {
+        if hv.name.eq_ignore_ascii_case(header_name) {
+            for token in hv.value.split(|&b| b == b',') {
+                let tok = trim_ows(token);
+                if !tok.is_empty() && tok.eq_ignore_ascii_case(expected) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_vchar(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn is_safe_request_id(s: &str) -> bool {
+    s.len() <= 128 && is_safe_vchar(s)
 }
 
 fn write_slice(cursor: &mut io::Cursor<&mut [u8]>, bytes: &[u8]) -> Result<(), ProxyError> {
@@ -1152,5 +1440,238 @@ mod tests {
         .expect("root head");
         let root_text = std::str::from_utf8(&out_root[..n_root]).expect("utf8");
         assert!(!root_text.contains("Access-Control-Allow-Origin:"));
+    }
+
+    #[test]
+    fn request_predicates_keep_alive_upgrade_and_safe_methods() {
+        let ka_req = parse_request(
+            b"GET /events HTTP/1.1\r\nHost: api.local\r\nConnection: keep-alive\r\nX-Trace: 42\r\n\r\n",
+            1024,
+            64,
+        )
+        .expect("ka req");
+        assert_eq!(ka_req.header("x-trace"), Some("42"));
+        assert_eq!(ka_req.header("X-Missing"), None);
+        assert!(ka_req.client_wants_keep_alive());
+        assert!(!ka_req.is_websocket_upgrade());
+        assert!(ka_req.is_safe_method());
+        assert!(ka_req.is_idempotent());
+
+        let implicit_req = parse_request(b"GET /legacy HTTP/1.1\r\nHost: api.local\r\n\r\n", 1024, 64)
+            .expect("implicit req");
+        assert!(!implicit_req.client_wants_keep_alive());
+
+        let close_override = parse_request(
+            b"GET /close HTTP/1.1\r\nHost: api.local\r\nConnection: keep-alive, close\r\n\r\n",
+            1024,
+            64,
+        )
+        .expect("close override");
+        assert!(!close_override.client_wants_keep_alive());
+        assert_ne!(
+            ka_req.client_wants_keep_alive(),
+            close_override.client_wants_keep_alive()
+        );
+
+        let ws_req = parse_request(
+            b"GET /ws HTTP/1.1\r\nHost: ws.local\r\nConnection: keep-alive, Upgrade, X-Drop\r\nX-Drop: secret\r\nUpgrade: websocket\r\nSec-WebSocket-Key: abc==\r\n\r\n",
+            1024,
+            64,
+        )
+        .expect("ws req");
+        assert!(ws_req.is_websocket_upgrade());
+        assert!(!ws_req.client_wants_keep_alive());
+
+        let post_req = parse_request(
+            b"POST /charge HTTP/1.1\r\nHost: api.local\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            64,
+        )
+        .expect("post req");
+        assert!(!post_req.is_safe_method());
+        assert!(!post_req.is_idempotent());
+
+        let put_req = parse_request(
+            b"PUT /item HTTP/1.1\r\nHost: api.local\r\nContent-Length: 0\r\n\r\n",
+            1024,
+            64,
+        )
+        .expect("put req");
+        assert!(!put_req.is_safe_method());
+        assert!(put_req.is_idempotent());
+
+        let route = RouteMatch {
+            upstream: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001),
+            prepend_slash: false,
+            tail: "/ws",
+        };
+        let mut ws_pass = [0u8; 1024];
+        let n_pass = write_forwarded_request_head_ext(
+            &mut ws_pass,
+            &ws_req,
+            route,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            ForwardRequestOptions {
+                is_tls: true,
+                blindbind_key_sha256: None,
+                request_id: Some("req-ws-1"),
+                preserve_upgrade: true,
+                keep_alive: false,
+            },
+        )
+        .expect("ws passthrough");
+        let pass_text = std::str::from_utf8(&ws_pass[..n_pass]).expect("ascii");
+        assert!(pass_text.contains("Upgrade: websocket\r\n"));
+        assert!(pass_text.contains("Connection: Upgrade\r\n"));
+        assert!(pass_text.contains("Sec-WebSocket-Key: abc==\r\n"));
+        assert!(pass_text.contains("X-Request-Id: req-ws-1\r\n"));
+        assert!(!pass_text.contains("X-Drop"));
+
+        // Counterfactual knockout: disabling preserve_upgrade strips Upgrade and closes.
+        let mut ws_strip = [0u8; 1024];
+        let n_strip = write_forwarded_request_head_ext(
+            &mut ws_strip,
+            &ws_req,
+            route,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            ForwardRequestOptions {
+                is_tls: true,
+                blindbind_key_sha256: None,
+                request_id: Some("req-ws-1"),
+                preserve_upgrade: false,
+                keep_alive: false,
+            },
+        )
+        .expect("ws stripped");
+        let strip_text = std::str::from_utf8(&ws_strip[..n_strip]).expect("ascii");
+        assert!(!strip_text.contains("Upgrade:"));
+        assert!(strip_text.contains("Connection: close\r\n"));
+        assert_ne!(pass_text, strip_text);
+    }
+
+    #[test]
+    fn response_sse_switching_protocols_keep_alive_and_304_knockouts() {
+        let sse_resp = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n\r\n",
+            64,
+        )
+        .expect("sse resp");
+        assert!(sse_resp.is_sse());
+        assert!(!sse_resp.is_switching_protocols());
+        assert_eq!(sse_resp.header("Cache-Control"), Some("no-cache"));
+
+        let plain_resp = parse_response_head(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok",
+            64,
+        )
+        .expect("plain resp");
+        assert!(!plain_resp.is_sse());
+        assert_ne!(sse_resp.is_sse(), plain_resp.is_sse());
+
+        let mut ka_out = [0u8; 1024];
+        let n_ka = write_forwarded_response_head_ext(
+            &mut ka_out,
+            &plain_resp,
+            ForwardResponseOptions {
+                is_tls: true,
+                permissions_policy: None,
+                request_id: Some("req-ka-9"),
+                preserve_upgrade: false,
+                keep_alive: true,
+            },
+        )
+        .expect("ka resp");
+        let ka_text = std::str::from_utf8(&ka_out[..n_ka]).expect("ascii");
+        assert!(ka_text.contains("Connection: keep-alive\r\n"));
+        assert!(ka_text.contains("X-Request-Id: req-ka-9\r\n"));
+        assert!(ka_text.contains(HSTS_HEADER_LINE));
+
+        let sw_resp = parse_response_head(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade, X-Hop\r\nX-Hop: drop\r\nSec-WebSocket-Accept: xyz\r\n\r\n",
+            64,
+        )
+        .expect("101 resp");
+        assert!(sw_resp.is_switching_protocols());
+
+        let mut sw_pass = [0u8; 1024];
+        let n_sw_pass = write_forwarded_response_head_ext(
+            &mut sw_pass,
+            &sw_resp,
+            ForwardResponseOptions {
+                is_tls: false,
+                permissions_policy: None,
+                request_id: Some("req-101"),
+                preserve_upgrade: true,
+                keep_alive: false,
+            },
+        )
+        .expect("101 passthrough");
+        let sw_pass_text = std::str::from_utf8(&sw_pass[..n_sw_pass]).expect("ascii");
+        assert!(sw_pass_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(sw_pass_text.contains("Upgrade: websocket\r\n"));
+        assert!(sw_pass_text.contains("Connection: Upgrade\r\n"));
+        assert!(sw_pass_text.contains("Sec-WebSocket-Accept: xyz\r\n"));
+        assert!(!sw_pass_text.contains("X-Hop"));
+
+        let mut sw_strip = [0u8; 1024];
+        let n_sw_strip = write_forwarded_response_head_ext(
+            &mut sw_strip,
+            &sw_resp,
+            ForwardResponseOptions {
+                is_tls: false,
+                permissions_policy: None,
+                request_id: Some("req-101"),
+                preserve_upgrade: false,
+                keep_alive: false,
+            },
+        )
+        .expect("101 stripped");
+        let sw_strip_text = std::str::from_utf8(&sw_strip[..n_sw_strip]).expect("ascii");
+        assert!(!sw_strip_text.contains("Upgrade:"));
+        assert!(sw_strip_text.contains("Connection: close\r\n"));
+        assert_ne!(sw_pass_text, sw_strip_text);
+
+        let mut st_buf = [0u8; 1024];
+        let n_st = write_static_response_head_cached(
+            &mut st_buf,
+            "application/javascript; charset=utf-8",
+            512,
+            StaticResponseOptions {
+                content_digest_b64: Some("digest=="),
+                csp: None,
+                etag: Some("\"v1-abc\""),
+                is_tls: true,
+                allow_cors: true,
+                keep_alive: true,
+            },
+        )
+        .expect("cached static");
+        let st_text = std::str::from_utf8(&st_buf[..n_st]).expect("ascii");
+        assert!(st_text.contains("ETag: \"v1-abc\"\r\n"));
+        assert!(st_text.contains("Connection: keep-alive\r\n"));
+        assert!(st_text.contains("Access-Control-Allow-Origin: *\r\n"));
+
+        let mut nm_ka = [0u8; 1024];
+        let n_nm_ka =
+            write_not_modified_response(&mut nm_ka, "\"v1-abc\"", true, true, true).expect("304 ka");
+        let nm_ka_text = std::str::from_utf8(&nm_ka[..n_nm_ka]).expect("ascii");
+        assert!(nm_ka_text.starts_with("HTTP/1.1 304 Not Modified\r\n"));
+        assert!(nm_ka_text.contains("ETag: \"v1-abc\"\r\n"));
+        assert!(nm_ka_text.contains("Connection: keep-alive\r\n"));
+        assert!(!nm_ka_text.contains("Content-Length:"));
+
+        let mut nm_close = [0u8; 1024];
+        let n_nm_close = write_not_modified_response(&mut nm_close, "\"v1-abc\"", false, false, false)
+            .expect("304 close");
+        let nm_close_text = std::str::from_utf8(&nm_close[..n_nm_close]).expect("ascii");
+        assert!(nm_close_text.contains("Connection: close\r\n"));
+        assert_ne!(nm_ka_text, nm_close_text);
+
+        let eof_resp = parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n", 64)
+            .expect("eof resp");
+        assert!(!eof_resp.supports_keep_alive(false));
+        assert!(eof_resp.supports_keep_alive(true));
+        assert!(plain_resp.supports_keep_alive(false));
+        assert!(sse_resp.is_sse());
     }
 }
