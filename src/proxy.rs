@@ -1702,6 +1702,24 @@ fn handle_single_request(ctx: &mut RequestCtx<'_>) -> Result<RequestOutcome, (Pr
         });
     }
 
+    // 5b. Fail-closed signed 65536 B slab guard for PUT routes configured with route_require_signed_slab.
+    if req.method.eq_ignore_ascii_case("PUT")
+        && ctx.cfg.effective_require_signed_slab(req_host, req.target)
+    {
+        if !has_signed_slab_headers(&req) {
+            return Err((
+                ProxyError::Unauthorized("missing signed slab headers\n"),
+                None,
+            ));
+        }
+        if req.is_chunked || req.content_length != Some(65_536) {
+            return Err((
+                ProxyError::BadRequest("signed slab requires exact Content-Length 65536\n"),
+                None,
+            ));
+        }
+    }
+
     // 6. Per-route concurrency bulkhead check (Little's Law anti-starvation).
     let bulkheads = ctx.state.current_route_bulkheads();
     let _bulkhead_guard =
@@ -2718,6 +2736,32 @@ fn verify_optional_client_blindbind(
     verify_res.map_err(|_| ProxyError::Unauthorized("blindbind verification failed\n"))?;
     let pk_bytes = client_pk.to_bytes();
     Ok(Some(hex_encode(&sha256(&pk_bytes))))
+}
+
+fn has_non_empty_header_quad(req: &ParsedRequest<'_>, names: [&str; 4]) -> bool {
+    names
+        .iter()
+        .all(|name| req.header(name).is_some_and(|val| !val.trim().is_empty()))
+}
+
+fn has_signed_slab_headers(req: &ParsedRequest<'_>) -> bool {
+    has_non_empty_header_quad(
+        req,
+        [
+            "x-mailbox-pub",
+            "x-mailbox-ts",
+            "x-mailbox-nonce",
+            "x-mailbox-sig",
+        ],
+    ) || has_non_empty_header_quad(
+        req,
+        [
+            "x-blind-pubkey",
+            "x-blind-ts",
+            "x-blind-nonce",
+            "x-blind-sig",
+        ],
+    )
 }
 
 fn serve_blindbind_manifest(

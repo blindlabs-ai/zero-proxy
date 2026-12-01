@@ -178,6 +178,7 @@ pub struct ProxyConfig {
     pub route_permissions_policies: Vec<PrefixRule<String>>,
     pub route_defer_first_byte: Vec<PrefixRule<bool>>,
     pub route_max_inflight: Vec<PrefixRule<usize>>,
+    pub route_require_signed_slabs: Vec<PrefixRule<bool>>,
     pub host_rate_limits: Vec<HostRateLimit>,
     pub static_routes: Vec<StaticRoute>,
     pub redirects: Vec<HostRedirect>,
@@ -262,6 +263,7 @@ impl Default for ProxyConfig {
             route_permissions_policies: Vec::new(),
             route_defer_first_byte: Vec::new(),
             route_max_inflight: Vec::new(),
+            route_require_signed_slabs: Vec::new(),
             host_rate_limits: Vec::new(),
             static_routes: Vec::new(),
             redirects: Vec::new(),
@@ -370,6 +372,7 @@ impl ProxyConfig {
                 "--route-permissions-policy" => cfg.add_route_permissions_policy_spec(val)?,
                 "--route-defer-first-byte" => cfg.add_route_defer_first_byte_spec(val)?,
                 "--route-max-inflight" => cfg.add_route_max_inflight_spec(val)?,
+                "--route-require-signed-slab" => cfg.add_route_require_signed_slab_spec(val)?,
                 "--static" => cfg.add_static_spec(val)?,
                 "--redirect" => cfg.add_redirect_spec(val)?,
                 "--path-redirect" => cfg.add_path_redirect_spec(val)?,
@@ -572,6 +575,10 @@ impl ProxyConfig {
                 self.add_route_max_inflight_spec(rest)?;
                 continue;
             }
+            if let Some(rest) = strip_directive_prefix(line, "route_require_signed_slab") {
+                self.add_route_require_signed_slab_spec(rest)?;
+                continue;
+            }
             if let Some(rest) = strip_directive_prefix(line, "route") {
                 self.add_route_spec(rest)?;
                 continue;
@@ -601,6 +608,7 @@ impl ProxyConfig {
                 "route_permissions_policy" => self.add_route_permissions_policy_spec(val)?,
                 "route_defer_first_byte" => self.add_route_defer_first_byte_spec(val)?,
                 "route_max_inflight" => self.add_route_max_inflight_spec(val)?,
+                "route_require_signed_slab" => self.add_route_require_signed_slab_spec(val)?,
                 "static" => self.add_static_spec(val)?,
                 "redirect" => self.add_redirect_spec(val)?,
                 "path_redirect" => self.add_path_redirect_spec(val)?,
@@ -813,6 +821,26 @@ impl ProxyConfig {
             prefix,
             cap,
             "duplicate route_max_inflight prefix",
+        )
+    }
+
+    /// Parses and adds a per-route signed-slab guard (`[host] <prefix>` or `[host] <prefix>=<true|false>`).
+    pub fn add_route_require_signed_slab_spec(&mut self, spec: &str) -> Result<(), ProxyError> {
+        let (raw_lhs, enabled) = match spec.split_once('=') {
+            Some((lhs, raw_val)) => (
+                lhs.trim(),
+                parse_bool_strict(raw_val, "invalid route_require_signed_slab")?,
+            ),
+            None => (spec.trim(), true),
+        };
+        let (host, raw_prefix) = split_optional_host_and_path(raw_lhs)?;
+        let prefix = normalize_prefix(raw_prefix)?;
+        push_prefix_rule(
+            &mut self.route_require_signed_slabs,
+            host,
+            prefix,
+            enabled,
+            "duplicate route_require_signed_slab prefix",
         )
     }
 
@@ -1165,6 +1193,10 @@ impl ProxyConfig {
             &mut self.route_max_inflight,
             "duplicate route_max_inflight prefix",
         )?;
+        finalize_prefix_rules(
+            &mut self.route_require_signed_slabs,
+            "duplicate route_require_signed_slab prefix",
+        )?;
         Ok(())
     }
 
@@ -1350,6 +1382,13 @@ impl ProxyConfig {
             .unwrap_or(0)
     }
 
+    /// Returns whether `PUT` requests under `(host_header, target)` require signed 65536 B slab headers.
+    pub fn effective_require_signed_slab(&self, host_header: Option<&str>, target: &str) -> bool {
+        match_prefix_rule(&self.route_require_signed_slabs, host_header, target)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Returns the matching index into `self.route_max_inflight`, if any.
     pub fn match_max_inflight_index(
         &self,
@@ -1402,6 +1441,7 @@ impl ProxyConfig {
            --route-permissions-policy [host] <p>=<v>  Per-route Permissions-Policy override\n\
            --route-defer-first-byte [host] <p>=<bool> Defer response head until first body byte\n\
            --route-max-inflight [host] <p>=<n>        Per-route max inflight concurrency bulkhead\n\
+           --route-require-signed-slab [host] <p>     Require signed 65536 B PUT slab headers\n\
            --static [host] <path>=<file>              Static file route (optionally host-scoped)\n\
            --static-cors-prefix <prefix>              Static path prefix emitting Access-Control-Allow-Origin: *\n\
            --redirect <host>-><url>                   Per-host 301 redirect\n\
@@ -2328,5 +2368,44 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_route_require_signed_slab_directive_kv_and_cli() {
+        let mut cfg = ProxyConfig::default();
+        let mut burst_explicit = false;
+        cfg.apply_config_str(
+            "route = /=127.0.0.1:9000\n\
+             route_require_signed_slab /live/api/v1/slabs\n\
+             route_require_signed_slab = example.com /tenant/slabs\n\
+             route_require_signed_slab example.com /tenant/slabs/open=false\n",
+            &mut burst_explicit,
+        )
+        .expect("parse route_require_signed_slab");
+        cfg.finalize().expect("finalize");
+
+        assert!(cfg.effective_require_signed_slab(None, "/live/api/v1/slabs/s1/0/0"));
+        assert!(!cfg.effective_require_signed_slab(None, "/live/api/v1/streams"));
+        assert!(cfg.effective_require_signed_slab(Some("example.com:443"), "/tenant/slabs/a"));
+        assert!(!cfg.effective_require_signed_slab(Some("example.com"), "/tenant/slabs/open/a"));
+
+        let cli = ProxyConfig::from_args([
+            "--route",
+            "/=127.0.0.1:9000",
+            "--route-require-signed-slab",
+            "/live/api/v1/slabs",
+        ])
+        .expect("cli parse");
+        let CliAction::Run(cli_cfg) = cli else {
+            panic!("expected Run");
+        };
+        assert!(cli_cfg.effective_require_signed_slab(None, "/live/api/v1/slabs/abc/1/2"));
+
+        assert!(cfg
+            .add_route_require_signed_slab_spec("/live/api/v1/slabs")
+            .is_err());
+        assert!(cfg
+            .add_route_require_signed_slab_spec("/bad=maybe")
+            .is_err());
     }
 }

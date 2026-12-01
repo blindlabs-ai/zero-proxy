@@ -1227,3 +1227,77 @@ fn scenario_10_admin_listen_healthz_readyz_and_metrics_json() {
     assert!(String::from_utf8_lossy(&rz_down_body).contains("\"ready\":false"));
     assert_ne!(rz_ok_status, rz_down_status);
 }
+
+#[test]
+fn scenario_11_route_require_signed_slab_knockouts() {
+    let backend = MockBackend::start("slab-be", BackendControl::new(0));
+    let mut cfg = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("addr"),
+        rate_limit_rps: 0,
+        ..Default::default()
+    };
+    cfg.add_route_preserve_spec(&format!("/live/={}", backend.addr))
+        .expect("route");
+    cfg.add_route_require_signed_slab_spec("/live/api/v1/slabs")
+        .expect("signed slab rule");
+    let proxy = RunningProxy::start(cfg);
+    let addr = proxy.addr();
+
+    // 1. Missing signed-slab headers on PUT -> 401 Unauthorized (never hits backend).
+    let slab_payload = vec![b'S'; 65_536];
+    let mut missing_req = Vec::from(
+        b"PUT /live/api/v1/slabs/st1/0/0 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+            .as_slice(),
+    );
+    missing_req.extend_from_slice(&slab_payload);
+    let (st_missing, _, _) = send_exchange_raw(addr, &missing_req);
+    assert_eq!(st_missing, 401);
+    assert_eq!(backend.hits(), 0);
+
+    // 2. Partial X-Mailbox-* header quad -> 401 Unauthorized.
+    let mut partial_req = Vec::from(
+        b"PUT /live/api/v1/slabs/st1/0/0 HTTP/1.1\r\nHost: localhost\r\nX-Mailbox-Pub: pk1\r\nX-Mailbox-Ts: 1700000000\r\nX-Mailbox-Nonce: n1\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+            .as_slice(),
+    );
+    partial_req.extend_from_slice(&slab_payload);
+    let (st_partial, _, _) = send_exchange_raw(addr, &partial_req);
+    assert_eq!(st_partial, 401);
+    assert_eq!(backend.hits(), 0);
+
+    // 3. Valid X-Blind-* headers but wrong Content-Length (65535 B) -> 400 Bad Request.
+    let mut wrong_len_req = Vec::from(
+        b"PUT /live/api/v1/slabs/st1/0/0 HTTP/1.1\r\nHost: localhost\r\nX-Blind-Pubkey: pk1\r\nX-Blind-Ts: 1700000000\r\nX-Blind-Nonce: n1\r\nX-Blind-Sig: sig1\r\nContent-Length: 65535\r\nConnection: close\r\n\r\n"
+            .as_slice(),
+    );
+    wrong_len_req.extend_from_slice(&slab_payload[..65_535]);
+    let (st_bad_len, _, _) = send_exchange_raw(addr, &wrong_len_req);
+    assert_eq!(st_bad_len, 400);
+    assert_eq!(backend.hits(), 0);
+
+    // 4. Valid X-Mailbox-* headers + exact 65536 B PUT -> 200 OK (counterfactual against 401/400).
+    let mut ok_mailbox_req = Vec::from(
+        b"PUT /live/api/v1/slabs/st1/0/0 HTTP/1.1\r\nHost: localhost\r\nX-Mailbox-Pub: pk1\r\nX-Mailbox-Ts: 1700000000\r\nX-Mailbox-Nonce: n1\r\nX-Mailbox-Sig: sig1\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+            .as_slice(),
+    );
+    ok_mailbox_req.extend_from_slice(&slab_payload);
+    let (st_ok_mailbox, _, _) = send_exchange_raw(addr, &ok_mailbox_req);
+    assert_eq!(st_ok_mailbox, 200);
+    assert_ne!(st_missing, st_ok_mailbox);
+    assert_ne!(st_bad_len, st_ok_mailbox);
+
+    // 5. Valid X-Blind-* headers + exact 65536 B PUT -> 200 OK; GET on same prefix stays 200 OK.
+    let mut ok_blind_req = Vec::from(
+        b"PUT /live/api/v1/slabs/st1/0/1 HTTP/1.1\r\nHost: localhost\r\nX-Blind-Pubkey: pk1\r\nX-Blind-Ts: 1700000000\r\nX-Blind-Nonce: n2\r\nX-Blind-Sig: sig2\r\nContent-Length: 65536\r\nConnection: close\r\n\r\n"
+            .as_slice(),
+    );
+    ok_blind_req.extend_from_slice(&slab_payload);
+    let (st_ok_blind, _, _) = send_exchange_raw(addr, &ok_blind_req);
+    assert_eq!(st_ok_blind, 200);
+
+    let (st_get, _, _) = send_exchange_raw(
+        addr,
+        b"GET /live/api/v1/slabs/st1/0/0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st_get, 200);
+    assert_eq!(backend.hits(), 3);
+}
