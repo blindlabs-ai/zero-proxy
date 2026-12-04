@@ -85,18 +85,44 @@ const fn build_zetas() -> [i32; N] {
 const ZETAS: [i32; N] = build_zetas();
 
 #[inline]
+fn ct_caddq(a: i32) -> i32 {
+    let mask = a >> 31;
+    a + (Q & mask)
+}
+
+#[inline]
+fn ct_csubq(a: i32) -> i32 {
+    ct_caddq(a - Q)
+}
+
+#[inline]
+fn ct_abs_i32(x: i32) -> i32 {
+    let mask = x >> 31;
+    (x ^ mask).wrapping_sub(mask)
+}
+
+#[inline]
+fn ct_max_i32(a: i32, b: i32) -> i32 {
+    let diff = a - b;
+    let mask = diff >> 31;
+    a - (diff & mask)
+}
+
+/// Branchless constant-time signed 128-bit Barrett reduction modulo `Q`.
+#[inline]
 fn mod_q(x: i64) -> i32 {
-    x.rem_euclid(Q_I64) as i32
+    const BARRETT_MU: i128 = (1i128 << 64) / (Q as i128);
+    let x128 = i128::from(x);
+    let q_hat = (x128 * BARRETT_MU) >> 64;
+    let r = (x128 - q_hat * i128::from(Q)) as i32;
+    ct_csubq(ct_caddq(r))
 }
 
 #[inline]
 fn center_q(x: i32) -> i32 {
     let r = mod_q(i64::from(x));
-    if r > (Q - 1) / 2 {
-        r - Q
-    } else {
-        r
-    }
+    let mask = (((Q - 1) / 2) - r) >> 31;
+    r - (Q & mask)
 }
 
 fn ntt(a: &mut Poly) {
@@ -113,10 +139,8 @@ fn ntt(a: &mut Poly) {
             for j in start..start + len {
                 let t = mod_q(zeta * i64::from(a[j + len]));
                 let u = a[j];
-                let diff = u - t;
-                a[j + len] = if diff < 0 { diff + Q } else { diff };
-                let sum = u + t;
-                a[j] = if sum >= Q { sum - Q } else { sum };
+                a[j + len] = ct_caddq(u - t);
+                a[j] = ct_csubq(u + t);
             }
             start += 2 * len;
         }
@@ -137,10 +161,8 @@ fn inv_ntt(a: &mut Poly) {
             let zeta = i64::from(Q - ZETAS[m]);
             for j in start..start + len {
                 let t = a[j];
-                let sum = t + a[j + len];
-                a[j] = if sum >= Q { sum - Q } else { sum };
-                let diff = t - a[j + len];
-                let diff_pos = if diff < 0 { diff + Q } else { diff };
+                a[j] = ct_csubq(t + a[j + len]);
+                let diff_pos = ct_caddq(t - a[j + len]);
                 a[j + len] = mod_q(zeta * i64::from(diff_pos));
             }
             start += 2 * len;
@@ -174,10 +196,7 @@ fn poly_sub_mod_q(a: &Poly, b: &Poly) -> Poly {
 fn poly_inf_norm(a: &Poly) -> i32 {
     let mut max_abs = 0i32;
     for &c in a {
-        let v = center_q(c).abs();
-        if v > max_abs {
-            max_abs = v;
-        }
+        max_abs = ct_max_i32(max_abs, ct_abs_i32(center_q(c)));
     }
     max_abs
 }
@@ -275,36 +294,32 @@ fn power2round(r: i32) -> (i32, i32) {
 #[inline]
 fn decompose(r: i32) -> (i32, i32) {
     let r_plus = mod_q(i64::from(r));
-    let two_g2 = 2 * GAMMA2;
-    let rem = r_plus % two_g2;
-    let r0 = if rem > GAMMA2 { rem - two_g2 } else { rem };
-    if r_plus - r0 == Q - 1 {
-        (0, r0 - 1)
-    } else {
-        ((r_plus - r0) / two_g2, r0)
-    }
+    let mut r1 = (r_plus + 127) >> 7;
+    r1 = (r1 * 1025 + (1 << 21)) >> 22;
+    r1 &= 15;
+    let mut r0 = r_plus - r1 * (2 * GAMMA2);
+    let wrap_mask = ((Q - 1) / 2 - r0) >> 31;
+    r0 -= Q & wrap_mask;
+    (r1, r0)
 }
 
 #[inline]
 fn make_hint(z: i32, r: i32) -> u8 {
     let (r1, _) = decompose(r);
     let (v1, _) = decompose(mod_q(i64::from(r) + i64::from(z)));
-    u8::from(r1 != v1)
+    let diff = (r1 ^ v1) as u32;
+    ((diff | diff.wrapping_neg()) >> 31) as u8
 }
 
 #[inline]
 fn use_hint(h: u8, r: i32) -> i32 {
-    const M: i32 = (Q - 1) / (2 * GAMMA2);
+    const M_MASK: i32 = ((Q - 1) / (2 * GAMMA2)) - 1;
     let (r1, r0) = decompose(r);
-    if h == 1 {
-        if r0 > 0 {
-            (r1 + 1).rem_euclid(M)
-        } else {
-            (r1 - 1).rem_euclid(M)
-        }
-    } else {
-        r1
-    }
+    let pos_mask = (-r0) >> 31;
+    let delta = 2 * (pos_mask & 1) - 1;
+    let shifted = (r1 + delta) & M_MASK;
+    let h_mask = 0i32.wrapping_sub(i32::from(h) & 1);
+    (r1 & !h_mask) | (shifted & h_mask)
 }
 
 fn hint_bit_pack(h: &[[u8; N]; K], out: &mut [u8]) {
@@ -380,6 +395,12 @@ fn expand_a(rho: &[u8; 32]) -> [[Poly; L]; K] {
     mat
 }
 
+#[inline]
+fn mod5_lt15(z: u8) -> i32 {
+    let q = (u16::from(z) * 52) >> 8;
+    i32::from(z) - 5 * i32::from(q)
+}
+
 fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16) -> Poly {
     let mut xof = Shake256::new();
     xof.update(rho_prime);
@@ -392,11 +413,11 @@ fn rej_bounded_poly(rho_prime: &[u8; 64], nonce: u16) -> Poly {
         let z0 = b[0] & 0x0F;
         let z1 = b[0] >> 4;
         if z0 < 15 {
-            poly[j] = ETA - i32::from(z0 % 5);
+            poly[j] = ETA - mod5_lt15(z0);
             j += 1;
         }
         if z1 < 15 && j < N {
-            poly[j] = ETA - i32::from(z1 % 5);
+            poly[j] = ETA - mod5_lt15(z1);
             j += 1;
         }
     }
@@ -818,53 +839,35 @@ fn sign_from_mu(sk: &DecodedSecretKey, mu: &[u8; 64], rnd: &[u8; 32]) -> Signatu
         ntt(&mut c_hat);
 
         let mut z = [[0i32; N]; L];
-        let mut z_ok = true;
+        let mut z_max = 0i32;
         for s in 0..L {
             let mut cs1 = poly_pointwise_mul(&c_hat, &s1_hat[s]);
             inv_ntt(&mut cs1);
             for j in 0..N {
                 z[s][j] = center_q(mod_q(i64::from(y[s][j]) + i64::from(center_q(cs1[j]))));
             }
-            if poly_inf_norm(&z[s]) >= GAMMA1 - BETA {
-                z_ok = false;
-                break;
-            }
-        }
-        if !z_ok {
-            continue;
+            z_max = ct_max_i32(z_max, poly_inf_norm(&z[s]));
         }
 
         let mut w_minus_cs2 = [[0i32; N]; K];
-        let mut r0_ok = true;
+        let mut r0_max = 0i32;
         for r in 0..K {
             let mut cs2 = poly_pointwise_mul(&c_hat, &s2_hat[r]);
             inv_ntt(&mut cs2);
             w_minus_cs2[r] = poly_sub_mod_q(&w[r], &cs2);
             for &coeff in &w_minus_cs2[r] {
                 let (_, r0) = decompose(coeff);
-                if r0.abs() >= GAMMA2 - BETA {
-                    r0_ok = false;
-                    break;
-                }
+                r0_max = ct_max_i32(r0_max, ct_abs_i32(r0));
             }
-            if !r0_ok {
-                break;
-            }
-        }
-        if !r0_ok {
-            continue;
         }
 
         let mut hints = [[0u8; N]; K];
         let mut hint_weight = 0usize;
-        let mut ct0_ok = true;
+        let mut ct0_max = 0i32;
         for r in 0..K {
             let mut ct0 = poly_pointwise_mul(&c_hat, &t0_hat[r]);
             inv_ntt(&mut ct0);
-            if poly_inf_norm(&ct0) >= GAMMA2 {
-                ct0_ok = false;
-                break;
-            }
+            ct0_max = ct_max_i32(ct0_max, poly_inf_norm(&ct0));
             let r_arg = poly_add_mod_q(&w_minus_cs2[r], &ct0);
             for j in 0..N {
                 let neg_ct0 = mod_q(-i64::from(ct0[j]));
@@ -872,12 +875,14 @@ fn sign_from_mu(sk: &DecodedSecretKey, mu: &[u8; 64], rnd: &[u8; 32]) -> Signatu
                 hints[r][j] = bit;
                 hint_weight += usize::from(bit);
             }
-            if hint_weight > OMEGA {
-                ct0_ok = false;
-                break;
-            }
         }
-        if !ct0_ok {
+
+        // Accumulate all rejection checks across all l and k polynomials before the single public continue.
+        let reject_mask = ((GAMMA1 - BETA - 1 - z_max) >> 31)
+            | ((GAMMA2 - BETA - 1 - r0_max) >> 31)
+            | ((GAMMA2 - 1 - ct0_max) >> 31)
+            | (((OMEGA as i32) - (hint_weight as i32)) >> 31);
+        if reject_mask < 0 {
             continue;
         }
 
@@ -1033,4 +1038,81 @@ pub fn verify_external_mu(
     signature: &Signature,
 ) -> Result<(), Error> {
     verify_from_mu(public_key, mu, signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decompose_ref(r: i32) -> (i32, i32) {
+        let r_plus = r.rem_euclid(Q);
+        let two_g2 = 2 * GAMMA2;
+        let rem = r_plus % two_g2;
+        let r0 = if rem > GAMMA2 { rem - two_g2 } else { rem };
+        if r_plus - r0 == Q - 1 {
+            (0, r0 - 1)
+        } else {
+            ((r_plus - r0) / two_g2, r0)
+        }
+    }
+
+    #[test]
+    fn ct_mod_q_and_center_q_match_reference_over_edge_and_product_ranges() {
+        let samples: [i64; 14] = [
+            i64::MIN,
+            i64::MIN + 1,
+            -Q_I64 * Q_I64,
+            -Q_I64 * 2 - 1,
+            -Q_I64,
+            -1,
+            0,
+            1,
+            i64::from((Q - 1) / 2),
+            i64::from((Q - 1) / 2 + 1),
+            Q_I64 - 1,
+            Q_I64,
+            Q_I64 * Q_I64,
+            i64::MAX,
+        ];
+        for &x in &samples {
+            assert_eq!(i64::from(mod_q(x)), x.rem_euclid(Q_I64), "mod_q({x})");
+        }
+        for r in [0, 1, (Q - 1) / 2, (Q - 1) / 2 + 1, Q - 1, -1, -Q, 2 * Q - 1] {
+            let rm = r.rem_euclid(Q);
+            let expected = if rm > (Q - 1) / 2 { rm - Q } else { rm };
+            assert_eq!(center_q(r), expected, "center_q({r})");
+        }
+    }
+
+    #[test]
+    fn ct_decompose_matches_reference_exhaustively_over_0_to_q() {
+        for r in 0..Q {
+            assert_eq!(decompose(r), decompose_ref(r), "decompose({r})");
+        }
+    }
+
+    #[test]
+    fn ct_ntt_inv_ntt_roundtrip_and_use_hint_parity() {
+        let mut poly: Poly = core::array::from_fn(|i| ((i as i32 * 97_531) % Q) - (Q / 2));
+        let orig: Poly = core::array::from_fn(|i| mod_q(i64::from(poly[i])));
+        ntt(&mut poly);
+        inv_ntt(&mut poly);
+        assert_eq!(poly, orig);
+
+        for r in (0..Q).step_by(257) {
+            for h in [0u8, 1u8] {
+                let (r1, r0) = decompose_ref(r);
+                let expected = if h == 1 {
+                    if r0 > 0 {
+                        (r1 + 1).rem_euclid(16)
+                    } else {
+                        (r1 - 1).rem_euclid(16)
+                    }
+                } else {
+                    r1
+                };
+                assert_eq!(use_hint(h, r), expected, "use_hint({h}, {r})");
+            }
+        }
+    }
 }

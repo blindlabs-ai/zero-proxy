@@ -91,6 +91,7 @@ mod native {
     const SSL_CTRL_SET_TLSEXT_SERVERNAME_CB: c_int = 53;
     const SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG: c_int = 54;
     const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+    const SSL_CTRL_SET_GROUPS_LIST: c_int = 92;
     const SSL_CTRL_SET_MIN_PROTO_VERSION: c_int = 123;
     const SSL_CTRL_SET_MAX_PROTO_VERSION: c_int = 124;
     const TLSEXT_NAMETYPE_HOST_NAME: c_int = 0;
@@ -412,6 +413,8 @@ mod native {
         default_info: Option<LeafCertIntegrity>,
         info_by_host: HashMap<String, LeafCertIntegrity>,
         min_version: TlsMinVersion,
+        require_pqc: bool,
+        pqc_groups_active: bool,
         generation: u64,
     }
 
@@ -439,6 +442,8 @@ mod native {
                         default_info: None,
                         info_by_host: HashMap::new(),
                         min_version: TlsMinVersion::Tls12,
+                        require_pqc: false,
+                        pqc_groups_active: false,
                         generation: 0,
                     }),
                 }),
@@ -463,6 +468,37 @@ mod native {
                 .unwrap_or(false)
         }
 
+        /// Returns true if strict PQC TLS groups (`X25519MLKEM768:MLKEM1024`) are required.
+        pub fn require_pqc(&self) -> bool {
+            self.core.inner.read().map(|g| g.require_pqc).unwrap_or(false)
+        }
+
+        /// Returns true if PQC TLS key exchange groups are active on loaded server contexts.
+        pub fn pqc_groups_active(&self) -> bool {
+            self.core
+                .inner
+                .read()
+                .map(|g| g.pqc_groups_active)
+                .unwrap_or(false)
+        }
+
+        /// Configures strict PQC enforcement on the store, failing closed if OpenSSL lacks PQC groups.
+        pub fn set_require_pqc(&self, require_pqc: bool) -> Result<bool, ProxyError> {
+            let pqc_supported = pqc_tls_groups_supported();
+            if require_pqc && !pqc_supported {
+                return Err(ProxyError::Tls(
+                    "strict PQC TLS required (X25519MLKEM768:MLKEM1024 unavailable)",
+                ));
+            }
+            let mut guard = self
+                .core
+                .inner
+                .write()
+                .map_err(|_| ProxyError::Tls("cert store lock poisoned"))?;
+            guard.require_pqc = require_pqc;
+            Ok(pqc_supported)
+        }
+
         /// Returns the loaded leaf certificate integrity metadata for `host` (or default).
         pub fn leaf_cert_info(&self, host: Option<&str>) -> Option<LeafCertIntegrity> {
             let guard = self.core.inner.read().ok()?;
@@ -485,14 +521,19 @@ mod native {
             key_pem: &[u8],
             set_default: bool,
         ) -> Result<(), ProxyError> {
-            let min_version = self
+            let (min_version, require_pqc) = self
                 .core
                 .inner
                 .read()
-                .map(|g| g.min_version)
-                .unwrap_or(TlsMinVersion::Tls12);
-            let (raw_holder, info) =
-                build_server_ctx_from_pem(cert_pem, key_pem, self.core_ptr(), min_version)?;
+                .map(|g| (g.min_version, g.require_pqc))
+                .unwrap_or((TlsMinVersion::Tls12, false));
+            let (raw_holder, info, pqc_active) = build_server_ctx_from_pem(
+                cert_pem,
+                key_pem,
+                self.core_ptr(),
+                min_version,
+                require_pqc,
+            )?;
             let holder = Arc::new(raw_holder);
             let mut guard = self
                 .core
@@ -508,6 +549,7 @@ mod native {
                 guard.default_ctx = Some(holder);
                 guard.default_info = Some(info);
             }
+            guard.pqc_groups_active = pqc_active;
             guard.generation = guard.generation.saturating_add(1);
             Ok(())
         }
@@ -531,19 +573,31 @@ mod native {
         /// atomically so active connections keep their old `SSL_CTX` refcount with zero drops.
         pub fn reload_from_config(&self, cfg: &ProxyConfig) -> Result<usize, ProxyError> {
             let min_version = cfg.tls_min_version;
+            let require_pqc = cfg.tls_require_pqc;
+            if require_pqc && !pqc_tls_groups_supported() {
+                return Err(ProxyError::Tls(
+                    "strict PQC TLS required (X25519MLKEM768:MLKEM1024 unavailable)",
+                ));
+            }
             let mut new_default: Option<Arc<SslCtxHolder>> = None;
             let mut new_map: HashMap<String, Arc<SslCtxHolder>> = HashMap::new();
             let mut new_default_info: Option<LeafCertIntegrity> = None;
             let mut new_info_map: HashMap<String, LeafCertIntegrity> = HashMap::new();
             let mut loaded = 0usize;
+            let mut pqc_active = false;
 
             if let (Some(cert_path), Some(key_path)) = (&cfg.tls_cert, &cfg.tls_key) {
                 let cert_pem = fs::read(cert_path)
                     .map_err(|_| ProxyError::Tls("failed to read tls_cert file"))?;
                 let key_pem = fs::read(key_path)
                     .map_err(|_| ProxyError::Tls("failed to read tls_key file"))?;
-                let (raw_holder, info) =
-                    build_server_ctx_from_pem(&cert_pem, &key_pem, self.core_ptr(), min_version)?;
+                let (raw_holder, info, ctx_pqc) = build_server_ctx_from_pem(
+                    &cert_pem,
+                    &key_pem,
+                    self.core_ptr(),
+                    min_version,
+                    require_pqc,
+                )?;
                 let holder = Arc::new(raw_holder);
                 if let Some(ref cn) = info.cn {
                     let norm = normalize_sni_host(cn);
@@ -552,6 +606,7 @@ mod native {
                 }
                 new_default = Some(holder);
                 new_default_info = Some(info);
+                pqc_active = ctx_pqc;
                 loaded += 1;
             }
 
@@ -564,11 +619,12 @@ mod native {
                             .map_err(|_| ProxyError::Tls("failed to read fullchain.pem"))?;
                         let key_pem = fs::read(&top_key)
                             .map_err(|_| ProxyError::Tls("failed to read privkey.pem"))?;
-                        let (raw_holder, info) = build_server_ctx_from_pem(
+                        let (raw_holder, info, ctx_pqc) = build_server_ctx_from_pem(
                             &cert_pem,
                             &key_pem,
                             self.core_ptr(),
                             min_version,
+                            require_pqc,
                         )?;
                         let holder = Arc::new(raw_holder);
                         if new_default.is_none() {
@@ -580,6 +636,11 @@ mod native {
                             new_map.insert(norm.clone(), holder);
                             new_info_map.insert(norm, info);
                         }
+                        pqc_active = if loaded == 0 {
+                            ctx_pqc
+                        } else {
+                            pqc_active && ctx_pqc
+                        };
                         loaded += 1;
                     }
 
@@ -601,11 +662,12 @@ mod native {
                                 let key_pem = fs::read(&key_file).map_err(|_| {
                                     ProxyError::Tls("failed to read host privkey.pem")
                                 })?;
-                                let (raw_holder, info) = build_server_ctx_from_pem(
+                                let (raw_holder, info, ctx_pqc) = build_server_ctx_from_pem(
                                     &cert_pem,
                                     &key_pem,
                                     self.core_ptr(),
                                     min_version,
+                                    require_pqc,
                                 )?;
                                 let holder = Arc::new(raw_holder);
                                 if new_default.is_none() {
@@ -614,6 +676,11 @@ mod native {
                                 }
                                 new_map.insert(host.clone(), holder);
                                 new_info_map.insert(host, info);
+                                pqc_active = if loaded == 0 {
+                                    ctx_pqc
+                                } else {
+                                    pqc_active && ctx_pqc
+                                };
                                 loaded += 1;
                             }
                         }
@@ -628,12 +695,16 @@ mod native {
                     .write()
                     .map_err(|_| ProxyError::Tls("cert store lock poisoned"))?;
                 guard.min_version = min_version;
+                guard.require_pqc = require_pqc;
                 if loaded > 0 {
                     guard.default_ctx = new_default;
                     guard.by_host = new_map;
                     guard.default_info = new_default_info;
                     guard.info_by_host = new_info_map;
+                    guard.pqc_groups_active = pqc_active;
                     guard.generation = guard.generation.saturating_add(1);
+                } else {
+                    guard.pqc_groups_active = pqc_tls_groups_supported();
                 }
             }
             Ok(loaded)
@@ -691,12 +762,69 @@ mod native {
         }
     }
 
+    /// Configure NIST FIPS 203 ML-KEM hybrid/pure TLS 1.3 groups.
+    ///
+    /// When `require_pqc` is true, sets strictly `X25519MLKEM768:MLKEM1024` and fails closed if
+    /// OpenSSL rejects PQC-only groups; when false, prefers PQC with `X25519:P-256` fallback on 3.0.x.
+    unsafe fn configure_pqc_groups(
+        ctx: *mut SSL_CTX,
+        require_pqc: bool,
+    ) -> Result<bool, ProxyError> {
+        if require_pqc {
+            let pqc_only_groups = c"X25519MLKEM768:MLKEM1024";
+            if SSL_CTX_ctrl(
+                ctx,
+                SSL_CTRL_SET_GROUPS_LIST,
+                0,
+                pqc_only_groups.as_ptr() as *mut c_void,
+            ) == 1
+            {
+                return Ok(true);
+            }
+            ERR_clear_error();
+            return Err(ProxyError::Tls(
+                "strict PQC TLS required (X25519MLKEM768:MLKEM1024 unavailable)",
+            ));
+        }
+        let pqc_groups = c"X25519MLKEM768:MLKEM1024:X25519:P-256";
+        if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, pqc_groups.as_ptr() as *mut c_void) == 1 {
+            return Ok(true);
+        }
+        ERR_clear_error();
+        let fallback_groups = c"X25519:P-256";
+        if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, fallback_groups.as_ptr() as *mut c_void)
+            != 1
+        {
+            return Err(ProxyError::Tls("failed to configure TLS key exchange groups"));
+        }
+        Ok(false)
+    }
+
+    /// Returns `true` if the linked OpenSSL library supports strict PQC TLS 1.3 groups
+    /// (`X25519MLKEM768:MLKEM1024`).
+    pub fn pqc_tls_groups_supported() -> bool {
+        unsafe {
+            ERR_clear_error();
+            let method = TLS_server_method();
+            if method.is_null() {
+                return false;
+            }
+            let ctx = SSL_CTX_new(method);
+            if ctx.is_null() {
+                return false;
+            }
+            let holder = SslCtxHolder { raw: ctx };
+            configure_pqc_groups(holder.raw, true).is_ok()
+        }
+    }
+
     fn build_server_ctx_from_pem(
         cert_pem: &[u8],
         key_pem: &[u8],
         store_ptr: *mut c_void,
         min_version: TlsMinVersion,
-    ) -> Result<(SslCtxHolder, LeafCertIntegrity), ProxyError> {
+        require_pqc: bool,
+    ) -> Result<(SslCtxHolder, LeafCertIntegrity, bool), ProxyError> {
         if cert_pem.is_empty() || key_pem.is_empty() {
             return Err(ProxyError::Tls("empty PEM certificate or key"));
         }
@@ -734,6 +862,7 @@ mod native {
             {
                 return Err(ProxyError::Tls("failed to configure TLS 1.3 ciphersuites"));
             }
+            let pqc_active = configure_pqc_groups(ctx, require_pqc)?;
             if SSL_CTX_set_cipher_list(
                 ctx,
                 c"ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
@@ -804,7 +933,7 @@ mod native {
             let _ = SSL_CTX_callback_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB, Some(sni_callback));
             let _ = SSL_CTX_ctrl(ctx, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, store_ptr);
 
-            Ok((holder, leaf_info))
+            Ok((holder, leaf_info, pqc_active))
         }
     }
 
@@ -1018,6 +1147,7 @@ mod native {
         max_proto: c_long,
         tls13_ciphersuite: Option<&'a str>,
         capture_keylog: bool,
+        require_pqc: bool,
     }
 
     impl ClientConnectOpts<'_> {
@@ -1027,6 +1157,7 @@ mod native {
                 max_proto,
                 tls13_ciphersuite: None,
                 capture_keylog: false,
+                require_pqc: false,
             }
         }
     }
@@ -1045,6 +1176,29 @@ mod native {
                 verify_peer,
                 ca_cert_path,
                 ClientConnectOpts::with_max_proto(TLS1_3_VERSION),
+            )
+            .map(|(s, _)| s)
+        }
+
+        /// Connects TLS requiring strict PQC key exchange (`X25519MLKEM768:MLKEM1024`) fail-closed.
+        pub fn connect_require_pqc(
+            stream: TcpStream,
+            server_name: &str,
+            verify_peer: bool,
+            ca_cert_path: Option<&Path>,
+        ) -> Result<Self, ProxyError> {
+            Self::connect_inner(
+                stream,
+                server_name,
+                verify_peer,
+                ca_cert_path,
+                ClientConnectOpts {
+                    min_proto: TLS1_3_VERSION,
+                    max_proto: TLS1_3_VERSION,
+                    tls13_ciphersuite: None,
+                    capture_keylog: false,
+                    require_pqc: true,
+                },
             )
             .map(|(s, _)| s)
         }
@@ -1085,6 +1239,7 @@ mod native {
                     max_proto: TLS1_3_VERSION,
                     tls13_ciphersuite,
                     capture_keylog: true,
+                    require_pqc: false,
                 },
             )
         }
@@ -1145,6 +1300,10 @@ mod native {
                         SSL_CTX_free(ctx);
                         return Err(ProxyError::Tls("failed to set client TLS 1.3 ciphersuite"));
                     }
+                }
+                if let Err(err) = configure_pqc_groups(ctx, opts.require_pqc) {
+                    SSL_CTX_free(ctx);
+                    return Err(err);
                 }
                 if opts.capture_keylog {
                     SSL_CTX_set_keylog_callback(ctx, Some(keylog_exporter_cb));
@@ -1832,6 +1991,10 @@ mod native {
 
     pub fn install_signal_handlers() {}
 
+    pub fn pqc_tls_groups_supported() -> bool {
+        false
+    }
+
     pub struct TlsCertStore;
 
     impl TlsCertStore {
@@ -1845,6 +2008,24 @@ mod native {
 
         pub fn has_certs(&self) -> bool {
             false
+        }
+
+        pub fn require_pqc(&self) -> bool {
+            false
+        }
+
+        pub fn pqc_groups_active(&self) -> bool {
+            false
+        }
+
+        pub fn set_require_pqc(&self, require_pqc: bool) -> Result<bool, ProxyError> {
+            if require_pqc {
+                Err(ProxyError::Tls(
+                    "strict PQC TLS required (X25519MLKEM768:MLKEM1024 unavailable)",
+                ))
+            } else {
+                Ok(false)
+            }
         }
 
         pub fn leaf_cert_info(&self, _host: Option<&str>) -> Option<LeafCertIntegrity> {
@@ -1930,6 +2111,15 @@ mod native {
 
     impl TlsClientStream {
         pub fn connect(
+            _stream: TcpStream,
+            _server_name: &str,
+            _verify_peer: bool,
+            _ca_cert_path: Option<&Path>,
+        ) -> Result<Self, ProxyError> {
+            Err(ProxyError::Tls("tls disabled under miri"))
+        }
+
+        pub fn connect_require_pqc(
             _stream: TcpStream,
             _server_name: &str,
             _verify_peer: bool,
@@ -2041,7 +2231,8 @@ mod native {
 
 pub use native::{
     cert_common_name, cert_days_until_expiry, cert_spki_sha256_b64, install_signal_handlers,
-    openssl_abi_sanity, EcP256Key, TlsCertStore, TlsClientStream, TlsServerStream,
+    openssl_abi_sanity, pqc_tls_groups_supported, EcP256Key, TlsCertStore, TlsClientStream,
+    TlsServerStream,
 };
 
 /// Unified client stream abstraction over plaintext TCP and OpenSSL TLS 1.2+/1.3.

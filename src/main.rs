@@ -50,6 +50,14 @@ fn main() -> ExitCode {
         cfg.max_conns_per_ip,
         cfg.drain_timeout_ms
     );
+    if cfg.tls_enabled() || cfg.tls_require_pqc {
+        eprintln!(
+            "  tls_require_pqc={}, pqc_groups_active={}, openssl_pqc_supported={}",
+            cfg.tls_require_pqc,
+            server.pqc_groups_active(),
+            zero_proxy::tls::pqc_tls_groups_supported()
+        );
+    }
     if let Some(http_addr) = server.http_local_addr() {
         eprintln!("  http acme+redirect listener on {}", http_addr);
     }
@@ -93,6 +101,25 @@ fn main() -> ExitCode {
         } else {
             eprintln!("  {} {} -> {}", kind, route.prefix, target_str);
         }
+    }
+    for (idx, udp_route) in cfg.udp_routes.iter().enumerate() {
+        let bound_addr = server
+            .udp_local_addrs()
+            .get(idx)
+            .copied()
+            .unwrap_or(udp_route.listen);
+        let pool_desc: Vec<String> = udp_route
+            .upstreams
+            .iter()
+            .map(|(addr, w)| {
+                if *w == 1 {
+                    addr.to_string()
+                } else {
+                    format!("{}@{}", addr, w)
+                }
+            })
+            .collect();
+        eprintln!("  udp_route {} -> {}", bound_addr, pool_desc.join(","));
     }
     for st in &cfg.static_routes {
         if let Some(ref host) = st.host {

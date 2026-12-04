@@ -40,6 +40,9 @@ use crate::tls::{
     install_signal_handlers, shutdown_requested, take_sighup, write_atomic_0600, ClientTransport,
     TlsCertStore, TlsServerStream,
 };
+use crate::udp_lb::{
+    render_udp_metrics_routes, UdpLbConfig, UdpLbCounters, UdpLbSnapshot, UdpRelay, UdpRelayHandle,
+};
 
 const STATIC_CACHE_CAP: usize = 256;
 const ACME_RETRY_BACKOFF_SECS: [u64; 4] = [60, 300, 900, 3600];
@@ -233,6 +236,8 @@ struct ProxyState {
     local_addr: SocketAddr,
     http_local_addr: Option<SocketAddr>,
     admin_local_addr: Option<SocketAddr>,
+    udp_routes: Vec<(SocketAddr, Arc<UdpLbCounters>)>,
+    udp_handles: Vec<UdpRelayHandle>,
 }
 
 fn read_arc_lock<T>(lock: &RwLock<Arc<T>>) -> Arc<T> {
@@ -467,6 +472,9 @@ impl ProxyState {
             if let Some(admin_addr) = self.admin_local_addr {
                 let _ = TcpStream::connect_timeout(&admin_addr, Duration::from_millis(100));
             }
+            for udp_handle in &self.udp_handles {
+                udp_handle.stop();
+            }
         }
     }
 }
@@ -514,6 +522,29 @@ impl ProxyHandle {
             .collect()
     }
 
+    /// Returns the bound listen addresses for all configured UDP front-door routes.
+    pub fn udp_local_addrs(&self) -> Vec<SocketAddr> {
+        self.state.udp_routes.iter().map(|(a, _)| *a).collect()
+    }
+
+    /// Returns true if PQC TLS key exchange groups are active on the loaded TLS store.
+    pub fn pqc_groups_active(&self) -> bool {
+        self.state
+            .tls_store
+            .as_ref()
+            .map(|s| s.pqc_groups_active())
+            .unwrap_or(false)
+    }
+
+    /// Returns point-in-time telemetry snapshots for all configured UDP front-door routes.
+    pub fn udp_snapshots(&self) -> Vec<(SocketAddr, UdpLbSnapshot)> {
+        self.state
+            .udp_routes
+            .iter()
+            .map(|(a, c)| (*a, c.snapshot()))
+            .collect()
+    }
+
     pub fn tls_store(&self) -> Option<Arc<TlsCertStore>> {
         self.state.tls_store.clone()
     }
@@ -543,6 +574,7 @@ pub struct ProxyServer {
     listener: TcpListener,
     http_listener: Option<TcpListener>,
     admin_listener: Option<TcpListener>,
+    udp_relays: Mutex<Vec<UdpRelay>>,
     state: Arc<ProxyState>,
 }
 
@@ -603,6 +635,25 @@ impl ProxyServer {
             None => (None, None),
         };
 
+        let mut udp_relays = Vec::with_capacity(config.udp_routes.len());
+        let mut udp_routes = Vec::with_capacity(config.udp_routes.len());
+        let mut udp_handles = Vec::with_capacity(config.udp_routes.len());
+        for route in &config.udp_routes {
+            let targets: Vec<UpstreamTarget> = route
+                .upstreams
+                .iter()
+                .map(|&(addr, weight)| UpstreamTarget::new(addr, weight))
+                .collect();
+            let mut udp_cfg = UdpLbConfig::new(route.listen, targets);
+            udp_cfg.strategy = config.lb_strategy;
+            udp_cfg.socket_tuner = Some(crate::udp_sockbuf::tune_udp_socket_buffers);
+            let relay = UdpRelay::bind(udp_cfg)?;
+            let handle = relay.handle();
+            udp_routes.push((handle.local_addr(), handle.counters()));
+            udp_handles.push(handle);
+            udp_relays.push(relay);
+        }
+
         let state = Arc::new(ProxyState {
             config: RwLock::new(Arc::new(config)),
             limiter: RwLock::new(limiter),
@@ -624,12 +675,15 @@ impl ProxyServer {
             local_addr,
             http_local_addr,
             admin_local_addr,
+            udp_routes,
+            udp_handles,
         });
 
         Ok(Self {
             listener,
             http_listener,
             admin_listener,
+            udp_relays: Mutex::new(udp_relays),
             state,
         })
     }
@@ -652,6 +706,20 @@ impl ProxyServer {
         self.state.admin_local_addr
     }
 
+    /// Returns the bound listen addresses for all configured UDP front-door routes.
+    pub fn udp_local_addrs(&self) -> Vec<SocketAddr> {
+        self.state.udp_routes.iter().map(|(a, _)| *a).collect()
+    }
+
+    /// Returns true if PQC TLS key exchange groups are active on the loaded TLS store.
+    pub fn pqc_groups_active(&self) -> bool {
+        self.state
+            .tls_store
+            .as_ref()
+            .map(|s| s.pqc_groups_active())
+            .unwrap_or(false)
+    }
+
     pub fn handle(&self) -> ProxyHandle {
         ProxyHandle {
             state: Arc::clone(&self.state),
@@ -668,6 +736,7 @@ impl ProxyServer {
         let admin_thread = self.spawn_admin_listener()?;
         let signal_thread = self.spawn_signal_watcher();
         let acme_thread = self.spawn_acme_renewal_thread();
+        let udp_threads = self.spawn_udp_relays()?;
 
         for incoming in self.listener.incoming() {
             if self.state.shutdown.load(Ordering::Acquire) {
@@ -745,6 +814,9 @@ impl ProxyServer {
             let _ = h.join();
         }
         if let Some(h) = acme_thread {
+            let _ = h.join();
+        }
+        for h in udp_threads {
             let _ = h.join();
         }
 
@@ -861,6 +933,28 @@ impl ProxyServer {
             })
             .map_err(|_| ProxyError::Io(io::ErrorKind::Other))?;
         Ok(Some(handle))
+    }
+
+    fn spawn_udp_relays(&self) -> Result<Vec<JoinHandle<()>>, ProxyError> {
+        let relays = {
+            let mut guard = match self.udp_relays.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        let mut joins = Vec::with_capacity(relays.len());
+        for relay in relays {
+            let (_, join) = relay.spawn()?;
+            let wrapper = thread::Builder::new()
+                .name("bp-udp-wait".to_owned())
+                .spawn(move || {
+                    let _ = join.join();
+                })
+                .map_err(|_| ProxyError::Io(io::ErrorKind::Other))?;
+            joins.push(wrapper);
+        }
+        Ok(joins)
     }
 
     fn spawn_signal_watcher(&self) -> Option<JoinHandle<()>> {
@@ -1306,46 +1400,74 @@ fn handle_admin_connection(stream: TcpStream, state: &ProxyState) {
 
     let path_end = req.target.find('?').unwrap_or(req.target.len());
     let path = &req.target[..path_end];
+    let query = &req.target[path_end..];
     let shutting_down = state.shutdown.load(Ordering::Acquire);
 
-    let (status_line, body) = match path {
-        "/healthz" => {
-            if shutting_down {
-                ("503 Service Unavailable", "{\"status\":\"shutting_down\"}\n".to_owned())
-            } else {
-                ("200 OK", "{\"status\":\"ok\"}\n".to_owned())
+    let want_prometheus = path == "/metrics/prometheus"
+        || (path == "/metrics" && query.contains("format=prometheus"));
+    let (status_line, content_type, body) = if want_prometheus {
+        (
+            "200 OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            render_udp_metrics_routes(&state.udp_routes),
+        )
+    } else {
+        match path {
+            "/healthz" => {
+                if shutting_down {
+                    (
+                        "503 Service Unavailable",
+                        "application/json; charset=utf-8",
+                        "{\"status\":\"shutting_down\"}\n".to_owned(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        "{\"status\":\"ok\"}\n".to_owned(),
+                    )
+                }
             }
-        }
-        "/readyz" => {
-            let pools = state.current_route_pools();
-            let all_ready = !shutting_down && pools.iter().all(|p| p.is_ready());
-            let body = format!(
-                "{{\"ready\":{},\"pools\":{}}}\n",
-                if all_ready { "true" } else { "false" },
-                pools.len()
-            );
-            if all_ready {
-                ("200 OK", body)
-            } else {
-                ("503 Service Unavailable", body)
+            "/readyz" => {
+                let pools = state.current_route_pools();
+                let all_ready = !shutting_down && pools.iter().all(|p| p.is_ready());
+                let body = format!(
+                    "{{\"ready\":{},\"pools\":{}}}\n",
+                    if all_ready { "true" } else { "false" },
+                    pools.len()
+                );
+                if all_ready {
+                    ("200 OK", "application/json; charset=utf-8", body)
+                } else {
+                    (
+                        "503 Service Unavailable",
+                        "application/json; charset=utf-8",
+                        body,
+                    )
+                }
             }
-        }
-        "/metrics" => ("200 OK", build_admin_metrics_json(state)),
-        _ => {
-            let _ = ProxyError::NotFound.write_http_response(&mut transport);
-            let _ = transport.shutdown(Shutdown::Both);
-            return;
+            "/metrics" => (
+                "200 OK",
+                "application/json; charset=utf-8",
+                build_admin_metrics_json(state),
+            ),
+            _ => {
+                let _ = ProxyError::NotFound.write_http_response(&mut transport);
+                let _ = transport.shutdown(Shutdown::Both);
+                return;
+            }
         }
     };
 
     let head = format!(
         "HTTP/1.1 {}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Type: {}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Connection: close\r\n\r\n",
         status_line,
+        content_type,
         body.len()
     );
     let _ = transport.write_all(head.as_bytes());
@@ -1444,7 +1566,75 @@ fn build_admin_metrics_json(state: &ProxyState) -> String {
             bh.rejected_total()
         );
     }
-    out.push_str("]}\n");
+    let mut udp_total = UdpLbSnapshot::default();
+    let mut udp_routes_json = String::new();
+    for (ui, (listen_addr, counters)) in state.udp_routes.iter().enumerate() {
+        if ui > 0 {
+            udp_routes_json.push(',');
+        }
+        let s = counters.snapshot();
+        udp_total.packets_in = udp_total.packets_in.saturating_add(s.packets_in);
+        udp_total.packets_out = udp_total.packets_out.saturating_add(s.packets_out);
+        udp_total.bytes_in = udp_total.bytes_in.saturating_add(s.bytes_in);
+        udp_total.bytes_out = udp_total.bytes_out.saturating_add(s.bytes_out);
+        udp_total.sessions_active = udp_total.sessions_active.saturating_add(s.sessions_active);
+        udp_total.rate_limited_drops = udp_total
+            .rate_limited_drops
+            .saturating_add(s.rate_limited_drops);
+        udp_total.dropped_invalid_magic = udp_total
+            .dropped_invalid_magic
+            .saturating_add(s.dropped_invalid_magic);
+        udp_total.dropped_table_full = udp_total
+            .dropped_table_full
+            .saturating_add(s.dropped_table_full);
+        udp_total.transient_send_drops = udp_total
+            .transient_send_drops
+            .saturating_add(s.transient_send_drops);
+        udp_total.backend_errors = udp_total.backend_errors.saturating_add(s.backend_errors);
+        let addr_str = listen_addr.to_string();
+        let _ = write!(
+            udp_routes_json,
+            "{{\"listen\":{},\"zero_proxy_udp_packets_in\":{},\"zero_proxy_udp_packets_out\":{},\"zero_proxy_udp_bytes_in\":{},\"zero_proxy_udp_bytes_out\":{},\"zero_proxy_udp_sessions_active\":{},\"zero_proxy_udp_drops\":{},\"zero_proxy_udp_rate_limited_drops\":{},\"zero_proxy_udp_invalid_magic_drops\":{},\"zero_proxy_udp_table_full_drops\":{},\"zero_proxy_udp_transient_send_drops\":{},\"zero_proxy_udp_backend_errors\":{}}}",
+            json_escape_str(&addr_str),
+            s.packets_in,
+            s.packets_out,
+            s.bytes_in,
+            s.bytes_out,
+            s.sessions_active,
+            s.total_drops(),
+            s.rate_limited_drops,
+            s.dropped_invalid_magic,
+            s.dropped_table_full,
+            s.transient_send_drops,
+            s.backend_errors
+        );
+    }
+    let tls_enabled = cfg.tls_enabled();
+    let tls_require_pqc = cfg.tls_require_pqc;
+    let pqc_groups_active = state
+        .tls_store
+        .as_ref()
+        .map(|s| s.pqc_groups_active())
+        .unwrap_or(false);
+    let _ = writeln!(
+        out,
+        "],\"udp\":{{\"zero_proxy_udp_packets_in\":{},\"zero_proxy_udp_packets_out\":{},\"zero_proxy_udp_bytes_in\":{},\"zero_proxy_udp_bytes_out\":{},\"zero_proxy_udp_sessions_active\":{},\"zero_proxy_udp_drops\":{},\"zero_proxy_udp_rate_limited_drops\":{},\"zero_proxy_udp_invalid_magic_drops\":{},\"zero_proxy_udp_table_full_drops\":{},\"zero_proxy_udp_transient_send_drops\":{},\"zero_proxy_udp_backend_errors\":{}}},\"udp_routes\":[{}],\"tls\":{{\"enabled\":{},\"tls_require_pqc\":{},\"pqc_groups_active\":{}}}}}",
+        udp_total.packets_in,
+        udp_total.packets_out,
+        udp_total.bytes_in,
+        udp_total.bytes_out,
+        udp_total.sessions_active,
+        udp_total.total_drops(),
+        udp_total.rate_limited_drops,
+        udp_total.dropped_invalid_magic,
+        udp_total.dropped_table_full,
+        udp_total.transient_send_drops,
+        udp_total.backend_errors,
+        udp_routes_json,
+        if tls_enabled { "true" } else { "false" },
+        if tls_require_pqc { "true" } else { "false" },
+        if pqc_groups_active { "true" } else { "false" }
+    );
     out
 }
 

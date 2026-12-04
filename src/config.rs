@@ -97,6 +97,13 @@ pub struct Route {
     pub strip_prefix: bool,
 }
 
+/// Bidirectional UDP front-door route mapping a listen socket to one or more weighted backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpRoute {
+    pub listen: SocketAddr,
+    pub upstreams: Vec<(SocketAddr, u32)>,
+}
+
 /// Static file serving rule mapping an exact request path (optionally host-scoped) to a local file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticRoute {
@@ -174,6 +181,7 @@ pub struct ProxyConfig {
     #[doc(hidden)]
     pub include_dir_loaded: bool,
     pub routes: Vec<Route>,
+    pub udp_routes: Vec<UdpRoute>,
     pub route_max_bodies: Vec<PrefixRule<u64>>,
     pub route_permissions_policies: Vec<PrefixRule<String>>,
     pub route_defer_first_byte: Vec<PrefixRule<bool>>,
@@ -187,6 +195,7 @@ pub struct ProxyConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_min_version: TlsMinVersion,
+    pub tls_require_pqc: bool,
     pub blindbind_seed_file: Option<PathBuf>,
     pub static_csp: Option<String>,
     pub static_cors_prefix: Option<String>,
@@ -233,12 +242,14 @@ impl fmt::Debug for ProxyConfig {
             .field("config_path", &self.config_path)
             .field("include_dir", &self.include_dir)
             .field("routes", &self.routes)
+            .field("udp_routes", &self.udp_routes)
             .field("host_rate_limits", &self.host_rate_limits)
             .field("static_routes", &self.static_routes)
             .field("redirects", &self.redirects)
             .field("path_redirects", &self.path_redirects)
             .field("admin_listen", &self.admin_listen)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("tls_require_pqc", &self.tls_require_pqc)
             .field("lb_strategy", &self.lb_strategy)
             .field("health_check_path", &self.health_check_path)
             .field("health_check_header", &redacted_health_header)
@@ -259,6 +270,7 @@ impl Default for ProxyConfig {
             include_dir: None,
             include_dir_loaded: false,
             routes: Vec::new(),
+            udp_routes: Vec::new(),
             route_max_bodies: Vec::new(),
             route_permissions_policies: Vec::new(),
             route_defer_first_byte: Vec::new(),
@@ -272,6 +284,7 @@ impl Default for ProxyConfig {
             tls_cert: None,
             tls_key: None,
             tls_min_version: TlsMinVersion::Tls12,
+            tls_require_pqc: false,
             blindbind_seed_file: None,
             static_csp: None,
             static_cors_prefix: None,
@@ -359,6 +372,19 @@ impl ProxyConfig {
                 j += 2;
                 continue;
             }
+            if flag == "--tls-require-pqc" {
+                if let Some(next) = raw.get(j + 1) {
+                    if !next.starts_with('-') {
+                        cfg.tls_require_pqc =
+                            parse_bool_strict(next, "invalid --tls-require-pqc")?;
+                        j += 2;
+                        continue;
+                    }
+                }
+                cfg.tls_require_pqc = true;
+                j += 1;
+                continue;
+            }
             let val = raw
                 .get(j + 1)
                 .ok_or(ProxyError::Config("missing value for CLI flag"))?;
@@ -367,6 +393,7 @@ impl ProxyConfig {
                 "--http-listen" => cfg.http_listen = Some(parse_socket_addr(val)?),
                 "--include-dir" => cfg.set_include_dir(val)?,
                 "--route" | "--upstream" => cfg.add_route_spec(val)?,
+                "--udp-route" => cfg.add_udp_route_spec(val)?,
                 "--route-preserve" => cfg.add_route_preserve_spec(val)?,
                 "--route-max-body" => cfg.add_route_max_body_spec(val)?,
                 "--route-permissions-policy" => cfg.add_route_permissions_policy_spec(val)?,
@@ -583,6 +610,10 @@ impl ProxyConfig {
                 self.add_route_spec(rest)?;
                 continue;
             }
+            if let Some(rest) = strip_directive_prefix(line, "udp_route") {
+                self.add_udp_route_spec(rest)?;
+                continue;
+            }
             let (key, val) = line
                 .split_once('=')
                 .ok_or(ProxyError::Config("config line must be key=value"))?;
@@ -603,6 +634,7 @@ impl ProxyConfig {
                     self.set_include_dir(val)?;
                 }
                 "route" | "upstream" => self.add_route_spec(val)?,
+                "udp_route" => self.add_udp_route_spec(val)?,
                 "route_preserve" => self.add_route_preserve_spec(val)?,
                 "route_max_body" => self.add_route_max_body_spec(val)?,
                 "route_permissions_policy" => self.add_route_permissions_policy_spec(val)?,
@@ -616,6 +648,9 @@ impl ProxyConfig {
                 "tls_cert" => self.tls_cert = Some(PathBuf::from(val)),
                 "tls_key" => self.tls_key = Some(PathBuf::from(val)),
                 "tls_min_version" => self.tls_min_version = parse_tls_min_version(val)?,
+                "tls_require_pqc" => {
+                    self.tls_require_pqc = parse_bool_strict(val, "invalid tls_require_pqc")?;
+                }
                 "blindbind_seed_file" => self.blindbind_seed_file = Some(PathBuf::from(val)),
                 "static_csp" => self.static_csp = Some(validate_header_value(val)?),
                 "static_cors_prefix" => self.static_cors_prefix = Some(normalize_prefix(val)?),
@@ -724,6 +759,25 @@ impl ProxyConfig {
     /// Parses and adds a single strip-prefix route specification `[host] <prefix>=<ip:port>`.
     pub fn add_route_spec(&mut self, spec: &str) -> Result<(), ProxyError> {
         self.add_route_with_mode(spec, true)
+    }
+
+    /// Parses and adds a bidirectional UDP load-balanced route `<listen_addr> -> <backend1>[,<backend2>...]`.
+    pub fn add_udp_route_spec(&mut self, spec: &str) -> Result<(), ProxyError> {
+        let (raw_listen, raw_backends) = spec.split_once("->").ok_or(ProxyError::Config(
+            "udp_route must be <listen_addr> -> <backend1>[,<backend2>...]",
+        ))?;
+        let listen = parse_socket_addr(raw_listen.trim())?;
+        let upstreams = parse_upstream_pool(raw_backends.trim())?;
+        if upstreams.iter().any(|(addr, _)| *addr == listen) {
+            return Err(ProxyError::Config(
+                "udp_route backend cannot equal listen address",
+            ));
+        }
+        if self.udp_routes.iter().any(|r| r.listen == listen) {
+            return Err(ProxyError::Config("duplicate udp_route listen address"));
+        }
+        self.udp_routes.push(UdpRoute { listen, upstreams });
+        Ok(())
     }
 
     /// Parses and adds a preserve-prefix route specification `[host] <prefix>=<ip:port>`.
@@ -1058,12 +1112,13 @@ impl ProxyConfig {
             self.include_dir_loaded = true;
         }
         if self.routes.is_empty()
+            && self.udp_routes.is_empty()
             && self.static_routes.is_empty()
             && self.redirects.is_empty()
             && self.path_redirects.is_empty()
         {
             return Err(ProxyError::Config(
-                "at least one route, static file, or redirect must be configured",
+                "at least one route, udp_route, static file, or redirect must be configured",
             ));
         }
         if self.tls_cert.is_some() != self.tls_key.is_some() {
@@ -1161,6 +1216,29 @@ impl ProxyConfig {
                     }
                 }
                 route.upstream = route.upstreams[0].0;
+            }
+        }
+        for (idx, udp_route) in self.udp_routes.iter().enumerate() {
+            if udp_route.upstreams.is_empty() {
+                return Err(ProxyError::Config(
+                    "udp_route must specify at least one backend",
+                ));
+            }
+            for &(addr, weight) in &udp_route.upstreams {
+                if weight == 0 {
+                    return Err(ProxyError::Config("udp_route backend weight must be > 0"));
+                }
+                if addr == udp_route.listen {
+                    return Err(ProxyError::Config(
+                        "udp_route backend cannot equal listen address",
+                    ));
+                }
+            }
+            if self.udp_routes[..idx]
+                .iter()
+                .any(|prev| prev.listen == udp_route.listen)
+            {
+                return Err(ProxyError::Config("duplicate udp_route listen address"));
             }
         }
         // Sort longest prefix first, with host-scoped routes taking precedence over wildcard routes.
@@ -1436,6 +1514,7 @@ impl ProxyConfig {
            --listen <ip:port>               Primary HTTP/HTTPS bind address (default: 127.0.0.1:8080)\n\
            --http-listen <ip:port>          Optional HTTP :80 listener (ACME HTTP-01 + 301->HTTPS)\n\
            --route [host] <prefix>=<ip:port>          Strip-prefix reverse-proxy route (alias: --upstream)\n\
+           --udp-route <listen>-><b1>[,<b2>...]       Bidirectional UDP load-balanced route\n\
            --route-preserve [host] <prefix>=<ip:port> Preserve-path reverse-proxy route (repeatable)\n\
            --route-max-body [host] <prefix>=<bytes>   Per-route max_body override (repeatable)\n\
            --route-permissions-policy [host] <p>=<v>  Per-route Permissions-Policy override\n\
@@ -1450,6 +1529,7 @@ impl ProxyConfig {
            --tls-cert <file>                Default PEM certificate chain file\n\
            --tls-key <file>                 Default PEM private key file\n\
            --tls-min-version <1.2|1.3>      Minimum TLS protocol version (default: 1.2)\n\
+           --tls-require-pqc [bool]         Fail closed unless PQC TLS groups (X25519MLKEM768:MLKEM1024) are active\n\
            --blindbind-seed-file <file>     Optional 32-byte BlindBind hybrid keypair seed file\n\
            --static-csp <policy>            Optional Content-Security-Policy for static files\n\
            --acme-domain <host>             ACME v2 managed domain (repeatable)\n\
