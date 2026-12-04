@@ -10,7 +10,8 @@ use std::time::Duration;
 use crate::config::ProxyConfig;
 use crate::error::ProxyError;
 use crate::tls::{
-    cert_days_until_expiry, write_atomic_0600, EcP256Key, TlsCertStore, TlsClientStream,
+    cert_days_until_expiry, write_atomic_0600, EcCurve, EcKey, EcP256Key, TlsCertStore,
+    TlsClientStream,
 };
 
 /// RFC 8555 ACME v2 HTTP-01 well-known URL prefix.
@@ -321,6 +322,24 @@ pub fn base64url_encode(input: &[u8]) -> String {
     encode_base64_with(input, TABLE, false)
 }
 
+/// Builds canonical RFC 7638 JWK JSON for an EC key (`P-384` or legacy `P-256`).
+pub fn canonical_ec_jwk_json_for_curve(
+    curve: EcCurve,
+    x: &[u8],
+    y: &[u8],
+) -> Result<String, ProxyError> {
+    let want = curve.coord_len();
+    if x.len() != want || y.len() != want {
+        return Err(ProxyError::Acme("EC JWK coordinate length mismatch"));
+    }
+    Ok(format!(
+        "{{\"crv\":\"{}\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
+        curve.jwk_crv(),
+        base64url_encode(x),
+        base64url_encode(y)
+    ))
+}
+
 /// Builds canonical RFC 7638 JWK JSON for an EC P-256 public key `(x, y)`.
 pub fn canonical_ec_jwk_json(x: &[u8; 32], y: &[u8; 32]) -> String {
     format!(
@@ -328,6 +347,17 @@ pub fn canonical_ec_jwk_json(x: &[u8; 32], y: &[u8; 32]) -> String {
         base64url_encode(x),
         base64url_encode(y)
     )
+}
+
+/// Computes the RFC 7638 SHA-256 JWK thumbprint for an EC key (`P-384` or `P-256`).
+pub fn jwk_thumbprint_for_curve(
+    curve: EcCurve,
+    x: &[u8],
+    y: &[u8],
+) -> Result<String, ProxyError> {
+    let jwk = canonical_ec_jwk_json_for_curve(curve, x, y)?;
+    let digest = sha256(jwk.as_bytes());
+    Ok(base64url_encode(&digest))
 }
 
 /// Computes the RFC 7638 SHA-256 JWK thumbprint for an EC P-256 key.
@@ -363,20 +393,44 @@ pub fn json_escape_str(s: &str) -> String {
     out
 }
 
-/// Signer abstraction separating pure-Rust ACME protocol logic from OpenSSL P-256 FFI.
+/// Signer abstraction separating pure-Rust ACME protocol logic from OpenSSL EC FFI.
 pub trait AcmeSigner {
-    fn public_xy(&self) -> Result<([u8; 32], [u8; 32]), ProxyError>;
-    fn sign_es256(&self, signing_input: &[u8]) -> Result<[u8; 64], ProxyError>;
+    fn curve(&self) -> EcCurve;
+    fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError>;
+    fn sign_jws(&self, signing_input: &[u8]) -> Result<Vec<u8>, ProxyError>;
     fn create_csr_der(&self, domains: &[String]) -> Result<Vec<u8>, ProxyError>;
 }
 
-impl AcmeSigner for EcP256Key {
-    fn public_xy(&self) -> Result<([u8; 32], [u8; 32]), ProxyError> {
-        EcP256Key::public_xy(self)
+impl AcmeSigner for EcKey {
+    fn curve(&self) -> EcCurve {
+        EcKey::curve(self)
     }
 
-    fn sign_es256(&self, signing_input: &[u8]) -> Result<[u8; 64], ProxyError> {
-        EcP256Key::sign_es256(self, signing_input)
+    fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+        EcKey::public_xy_bytes(self)
+    }
+
+    fn sign_jws(&self, signing_input: &[u8]) -> Result<Vec<u8>, ProxyError> {
+        EcKey::sign_jws(self, signing_input)
+    }
+
+    fn create_csr_der(&self, domains: &[String]) -> Result<Vec<u8>, ProxyError> {
+        EcKey::create_csr_der(self, domains)
+    }
+}
+
+impl AcmeSigner for EcP256Key {
+    fn curve(&self) -> EcCurve {
+        EcCurve::P256
+    }
+
+    fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+        let (x, y) = EcP256Key::public_xy(self)?;
+        Ok((x.to_vec(), y.to_vec()))
+    }
+
+    fn sign_jws(&self, signing_input: &[u8]) -> Result<Vec<u8>, ProxyError> {
+        Ok(EcP256Key::sign_es256(self, signing_input)?.to_vec())
     }
 
     fn create_csr_der(&self, domains: &[String]) -> Result<Vec<u8>, ProxyError> {
@@ -384,7 +438,7 @@ impl AcmeSigner for EcP256Key {
     }
 }
 
-/// Builds an RFC 8555 flattened JWS (`ES256`) request body.
+/// Builds an RFC 8555 flattened JWS (`ES384` for P-384, `ES256` for legacy P-256) request body.
 ///
 /// Pass `payload_json = None` for RFC 8555 POST-as-GET requests (`"payload": ""`).
 pub fn build_jws_body<S: AcmeSigner>(
@@ -394,18 +448,22 @@ pub fn build_jws_body<S: AcmeSigner>(
     kid: Option<&str>,
     payload_json: Option<&str>,
 ) -> Result<String, ProxyError> {
+    let curve = signer.curve();
+    let alg = curve.jws_alg();
     let protected_json = match kid {
         Some(account_url) => format!(
-            "{{\"alg\":\"ES256\",\"kid\":{},\"nonce\":{},\"url\":{}}}",
+            "{{\"alg\":\"{}\",\"kid\":{},\"nonce\":{},\"url\":{}}}",
+            alg,
             json_escape_str(account_url),
             json_escape_str(nonce),
             json_escape_str(url)
         ),
         None => {
-            let (x, y) = signer.public_xy()?;
-            let jwk = canonical_ec_jwk_json(&x, &y);
+            let (x, y) = signer.public_xy_bytes()?;
+            let jwk = canonical_ec_jwk_json_for_curve(curve, &x, &y)?;
             format!(
-                "{{\"alg\":\"ES256\",\"jwk\":{},\"nonce\":{},\"url\":{}}}",
+                "{{\"alg\":\"{}\",\"jwk\":{},\"nonce\":{},\"url\":{}}}",
+                alg,
                 jwk,
                 json_escape_str(nonce),
                 json_escape_str(url)
@@ -424,7 +482,7 @@ pub fn build_jws_body<S: AcmeSigner>(
     signing_input.push('.');
     signing_input.push_str(&payload_b64);
 
-    let sig = signer.sign_es256(signing_input.as_bytes())?;
+    let sig = signer.sign_jws(signing_input.as_bytes())?;
     let sig_b64 = base64url_encode(&sig);
 
     Ok(format!(
@@ -939,10 +997,31 @@ pub struct IssuedCert {
     pub key_pem: Vec<u8>,
 }
 
+/// Builds an RFC 8555 `newOrder` JSON payload, emitting `"profile"` when configured.
+pub fn build_new_order_payload(domains: &[String], profile: Option<&str>) -> String {
+    let mut ids_json = String::from("{\"identifiers\":[");
+    for (idx, d) in domains.iter().enumerate() {
+        if idx > 0 {
+            ids_json.push(',');
+        }
+        ids_json.push_str("{\"type\":\"dns\",\"value\":");
+        ids_json.push_str(&json_escape_str(d));
+        ids_json.push('}');
+    }
+    ids_json.push(']');
+    if let Some(prof) = profile {
+        ids_json.push_str(",\"profile\":");
+        ids_json.push_str(&json_escape_str(prof));
+    }
+    ids_json.push('}');
+    ids_json
+}
+
 /// Pure-Rust RFC 8555 ACME v2 HTTP-01 client generic over transport and signer.
 pub struct AcmeClient<T, S> {
     directory_url: String,
     email: Option<String>,
+    profile: Option<String>,
     transport: T,
     account_signer: S,
     poll_interval: Duration,
@@ -959,11 +1038,18 @@ impl<T: AcmeTransport, S: AcmeSigner> AcmeClient<T, S> {
         Self {
             directory_url,
             email,
+            profile: None,
             transport,
             account_signer,
             poll_interval: Duration::from_millis(250),
             max_polls: 60,
         }
+    }
+
+    /// Configures an optional ACME order profile (e.g. `tlsserver`, `shortlived`, or `mtc`).
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// Executes the full RFC 8555 HTTP-01 issuance flow:
@@ -1032,20 +1118,11 @@ impl<T: AcmeTransport, S: AcmeSigner> AcmeClient<T, S> {
             .ok_or(ProxyError::Acme("ACME newAccount missing Location kid"))?
             .to_owned();
 
-        let (x, y) = self.account_signer.public_xy()?;
-        let thumbprint = jwk_thumbprint(&x, &y);
+        let (x, y) = self.account_signer.public_xy_bytes()?;
+        let thumbprint = jwk_thumbprint_for_curve(self.account_signer.curve(), &x, &y)?;
 
         // 4. Create new certificate order (`newOrder`).
-        let mut ids_json = String::from("{\"identifiers\":[");
-        for (idx, d) in domains.iter().enumerate() {
-            if idx > 0 {
-                ids_json.push(',');
-            }
-            ids_json.push_str("{\"type\":\"dns\",\"value\":");
-            ids_json.push_str(&json_escape_str(d));
-            ids_json.push('}');
-        }
-        ids_json.push_str("]}");
+        let ids_json = build_new_order_payload(domains, self.profile.as_deref());
 
         let order_resp = self.signed_post(
             &new_order_url,
@@ -1290,15 +1367,15 @@ pub fn issue_and_install_domain(
     let account_key = if acct_key_path.is_file() {
         let pem = std::fs::read(&acct_key_path)
             .map_err(|_| ProxyError::Acme("failed to read ACME account key"))?;
-        EcP256Key::from_pem(&pem)?
+        EcKey::from_pem(&pem)?
     } else {
-        let fresh = EcP256Key::generate()?;
+        let fresh = EcKey::generate()?;
         let pem = fresh.to_pem()?;
         write_atomic_0600(&acct_key_path, &pem)?;
         fresh
     };
 
-    let domain_key = EcP256Key::generate()?;
+    let domain_key = EcKey::generate()?;
     let domain_key_pem = domain_key.to_pem()?;
     let transport = StdAcmeTransport::new(
         Duration::from_millis(cfg.upstream_timeout_ms),
@@ -1309,7 +1386,8 @@ pub fn issue_and_install_domain(
         cfg.acme_email.clone(),
         transport,
         account_key,
-    );
+    )
+    .with_profile(cfg.acme_profile.clone());
     let domains = vec![domain.to_owned()];
     let cert_pem = client.issue_certificate(&domains, &domain_key, challenges)?;
 
@@ -1443,14 +1521,18 @@ mod tests {
     fn json_parser_and_jws_state_machine_under_miri() {
         struct MockSigner;
         impl AcmeSigner for MockSigner {
-            fn public_xy(&self) -> Result<([u8; 32], [u8; 32]), ProxyError> {
-                Ok(([0x11u8; 32], [0x22u8; 32]))
+            fn curve(&self) -> EcCurve {
+                EcCurve::P384
             }
-            fn sign_es256(&self, signing_input: &[u8]) -> Result<[u8; 64], ProxyError> {
+            fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+                Ok((vec![0x11u8; 48], vec![0x22u8; 48]))
+            }
+            fn sign_jws(&self, signing_input: &[u8]) -> Result<Vec<u8>, ProxyError> {
                 let d = sha256(signing_input);
-                let mut sig = [0u8; 64];
+                let mut sig = vec![0u8; 96];
                 sig[..32].copy_from_slice(&d);
-                sig[32..].copy_from_slice(&d);
+                sig[32..64].copy_from_slice(&d);
+                sig[64..].copy_from_slice(&d);
                 Ok(sig)
             }
             fn create_csr_der(&self, _domains: &[String]) -> Result<Vec<u8>, ProxyError> {
@@ -1568,5 +1650,96 @@ mod tests {
             .contains("BEGIN CERTIFICATE"));
         // Verify challenge token was cleaned up after completion.
         assert_eq!(challenges.get("tok42"), None);
+    }
+
+    #[test]
+    fn new_order_profile_and_p384_jwk_thumbprint_laws() {
+        let domains = vec!["blindlabs.ai".to_owned(), "api.blindlabs.ai".to_owned()];
+        let without_prof = build_new_order_payload(&domains, None);
+        let with_mtc = build_new_order_payload(&domains, Some("mtc"));
+        let with_short = build_new_order_payload(&domains, Some("shortlived"));
+        assert_ne!(with_mtc, without_prof);
+        assert_ne!(with_mtc, with_short);
+
+        let parsed_no_prof = parse_json(&without_prof).expect("parse order without profile");
+        assert!(parsed_no_prof.get("profile").is_none());
+
+        let parsed_mtc = parse_json(&with_mtc).expect("parse order with mtc");
+        assert_eq!(parsed_mtc.get_str("profile"), Some("mtc"));
+
+        // P-384 JWK uses crv="P-384" and 48-byte coordinates; mismatched length fails closed.
+        let jwk384 = canonical_ec_jwk_json_for_curve(EcCurve::P384, &[0x11u8; 48], &[0x22u8; 48])
+            .expect("P-384 JWK");
+        assert!(jwk384.starts_with("{\"crv\":\"P-384\",\"kty\":\"EC\",\"x\":\""));
+        assert!(canonical_ec_jwk_json_for_curve(EcCurve::P384, &[0x11u8; 32], &[0x22u8; 32]).is_err());
+
+        let tp384 =
+            jwk_thumbprint_for_curve(EcCurve::P384, &[0x11u8; 48], &[0x22u8; 48]).expect("tp384");
+        assert_eq!(tp384.len(), 43);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn jws_body_supports_p384_es384_and_legacy_p256_es256() {
+        fn decode_b64u(input: &str) -> Vec<u8> {
+            let mut out = Vec::with_capacity((input.len() * 3) / 4 + 3);
+            let mut acc: u32 = 0;
+            let mut bits: u32 = 0;
+            for b in input.bytes() {
+                let val = match b {
+                    b'A'..=b'Z' => (b - b'A') as u32,
+                    b'a'..=b'z' => (b - b'a' + 26) as u32,
+                    b'0'..=b'9' => (b - b'0' + 52) as u32,
+                    b'-' => 62,
+                    b'_' => 63,
+                    _ => panic!("invalid base64url byte"),
+                };
+                acc = (acc << 6) | val;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    out.push(((acc >> bits) & 0xff) as u8);
+                }
+            }
+            out
+        }
+
+        let p384 = EcKey::generate().expect("generate P-384");
+        let jws384 = build_jws_body(
+            &p384,
+            "https://acme.test/new-account",
+            "nonce-1",
+            None,
+            Some("{\"termsOfServiceAgreed\":true}"),
+        )
+        .expect("build ES384 JWS");
+        let parsed384 = parse_json(&jws384).expect("parse JWS 384");
+        let prot384_b64 = parsed384.get_str("protected").expect("protected");
+        let prot384_bytes = decode_b64u(prot384_b64);
+        let prot384_str = std::str::from_utf8(&prot384_bytes).expect("utf8");
+        assert!(prot384_str.contains("\"alg\":\"ES384\""));
+        assert!(prot384_str.contains("\"crv\":\"P-384\""));
+        let sig384 = parsed384.get_str("signature").expect("sig384");
+        assert_eq!(decode_b64u(sig384).len(), 96);
+
+        let legacy = EcP256Key::generate().expect("generate legacy P-256");
+        let legacy_pem = legacy.to_pem().expect("legacy PEM");
+        let reloaded = EcKey::from_pem(&legacy_pem).expect("reload legacy P-256");
+        let jws256 = build_jws_body(
+            &reloaded,
+            "https://acme.test/new-account",
+            "nonce-2",
+            None,
+            Some("{\"termsOfServiceAgreed\":true}"),
+        )
+        .expect("build ES256 JWS");
+        let parsed256 = parse_json(&jws256).expect("parse JWS 256");
+        let prot256_b64 = parsed256.get_str("protected").expect("protected");
+        let prot256_bytes = decode_b64u(prot256_b64);
+        let prot256_str = std::str::from_utf8(&prot256_bytes).expect("utf8");
+        assert!(prot256_str.contains("\"alg\":\"ES256\""));
+        assert!(prot256_str.contains("\"crv\":\"P-256\""));
+        let sig256 = parsed256.get_str("signature").expect("sig256");
+        assert_eq!(decode_b64u(sig256).len(), 64);
     }
 }

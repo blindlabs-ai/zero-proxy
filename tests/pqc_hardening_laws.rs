@@ -12,7 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zero_proxy::acme::{hex_encode, parse_json, sha256, JsonValue};
 use zero_proxy::blindbind::mldsa87;
 use zero_proxy::blindbind::Error as BlindBindError;
-use zero_proxy::tls::{pqc_tls_groups_supported, TlsCertStore, TlsClientStream};
+use zero_proxy::tls::{
+    pqc_tls_groups_supported, TlsCertStore, TlsClientStream, TLS_CLASSICAL_FALLBACK_GROUPS,
+    TLS_COMPAT_PQC_GROUPS, TLS_STRICT_PQC_GROUPS,
+};
 use zero_proxy::{CliAction, ProxyConfig, ProxyError, ProxyServer};
 
 struct TempDir {
@@ -459,4 +462,90 @@ fn p1_3_mldsa87_fips204_sizes_ct_parity_and_tamper_knockout_laws() {
         );
         bad_sig_bytes[byte_idx] ^= mask;
     }
+}
+
+#[test]
+fn p1_2_no_p256_tls_group_fallback_and_p384_acme_metrics_laws() {
+    assert_eq!(TLS_STRICT_PQC_GROUPS, "X25519MLKEM768:MLKEM1024");
+    assert_eq!(
+        TLS_COMPAT_PQC_GROUPS,
+        "X25519MLKEM768:MLKEM1024:X25519:P-384"
+    );
+    assert_eq!(TLS_CLASSICAL_FALLBACK_GROUPS, "X25519:P-384");
+    assert!(!TLS_STRICT_PQC_GROUPS.contains("P-256"));
+    assert!(!TLS_COMPAT_PQC_GROUPS.contains("P-256"));
+    assert!(!TLS_CLASSICAL_FALLBACK_GROUPS.contains("P-256"));
+    assert!(TLS_COMPAT_PQC_GROUPS.contains("P-384"));
+    assert!(TLS_CLASSICAL_FALLBACK_GROUPS.contains("P-384"));
+
+    let tls_src = include_str!("../src/tls.rs");
+    let fn_start = tls_src
+        .find("unsafe fn configure_pqc_groups")
+        .expect("configure_pqc_groups present");
+    let fn_end = fn_start + tls_src[fn_start..].find("\n    /// Returns").expect("fn end");
+    let configure_body = &tls_src[fn_start..fn_end];
+    assert!(
+        !configure_body.contains("P-256"),
+        "configure_pqc_groups must not contain P-256"
+    );
+    assert!(
+        configure_body.contains("X25519MLKEM768:MLKEM1024:X25519:P-384"),
+        "expected P-384 compat group list"
+    );
+    assert!(
+        configure_body.contains("X25519:P-384"),
+        "expected P-384 classical fallback group list"
+    );
+
+    // Fail-closed CLI check for invalid --acme-profile.
+    for bad_prof in ["", "bad profile", "mtc\"bad"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zero-proxy"))
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--route",
+                "/=127.0.0.1:9",
+                "--acme-profile",
+                bad_prof,
+            ])
+            .output()
+            .expect("spawn zero-proxy binary");
+        assert!(
+            !out.status.success(),
+            "invalid --acme-profile {:?} must exit non-zero",
+            bad_prof
+        );
+    }
+
+    // Live /metrics JSON surfaces acme.leaf_curve = "P-384" and acme.profile = "mtc".
+    let CliAction::Run(mut cfg) = ProxyConfig::from_args([
+        "--listen",
+        "127.0.0.1:0",
+        "--admin-listen",
+        "127.0.0.1:0",
+        "--route",
+        "/=127.0.0.1:9",
+        "--acme-profile",
+        "mtc",
+    ])
+    .expect("parse --acme-profile mtc")
+    else {
+        panic!("expected Run");
+    };
+    cfg.rate_limit_rps = 0;
+    let server = ProxyServer::bind(*cfg).expect("bind server");
+    let admin_addr = server.admin_local_addr().expect("admin addr");
+    let handle = server.handle();
+    let join = thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let metrics_body = http_get_admin(admin_addr, "/metrics");
+    let parsed = parse_json(&metrics_body).expect("parse /metrics");
+    let acme_obj = parsed.get("acme").expect("/metrics has acme");
+    assert_eq!(acme_obj.get_str("leaf_curve"), Some("P-384"));
+    assert_eq!(acme_obj.get_str("profile"), Some("mtc"));
+
+    handle.stop();
+    let _ = join.join();
 }

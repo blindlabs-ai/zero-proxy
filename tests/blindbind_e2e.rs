@@ -184,7 +184,7 @@ fn generate_self_signed_cert(dir: &Path, name: &str, cn: &str) -> (PathBuf, Path
             "-newkey",
             "ec",
             "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
+            "ec_paramgen_curve:secp384r1",
             "-nodes",
             "-keyout",
             key_path.to_str().expect("key path"),

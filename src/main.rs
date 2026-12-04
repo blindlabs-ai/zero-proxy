@@ -64,6 +64,17 @@ fn main() -> ExitCode {
     if let Some(admin_addr) = server.admin_local_addr() {
         eprintln!("  admin /healthz /readyz /metrics listener on {}", admin_addr);
     }
+    if cfg.oblivious_shaper_hz > 0.0 {
+        eprintln!(
+            "  oblivious_shaper: path={}, hz={}, frame_bytes={}, cover_cap={}, queue_cap={}, poisson_jitter={}",
+            cfg.oblivious_shaper_path,
+            cfg.oblivious_shaper_hz,
+            cfg.oblivious_shaper_frame_bytes,
+            cfg.oblivious_cover_cap,
+            cfg.oblivious_queue_cap,
+            cfg.oblivious_poisson_jitter
+        );
+    }
     eprintln!(
         "  lb_strategy={}, connect={}ms, ttfb={}ms, stream_idle={}ms, max_req={}ms, keepalive={}ms/{}reqs",
         cfg.lb_strategy.as_str(),
@@ -146,10 +157,11 @@ fn main() -> ExitCode {
     }
     if !cfg.acme_domains.is_empty() {
         eprintln!(
-            "  acme domains: {} (dir={}, renew={}d)",
+            "  acme domains: {} (dir={}, renew={}d, leaf_curve=P-384, profile={})",
             cfg.acme_domains.join(", "),
             cfg.acme_directory,
-            cfg.acme_renew_days
+            cfg.acme_renew_days,
+            cfg.acme_profile.as_deref().unwrap_or("default")
         );
     }
 

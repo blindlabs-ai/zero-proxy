@@ -16,6 +16,8 @@ pub mod error;
 pub mod http;
 pub mod lb;
 #[forbid(unsafe_code)]
+pub mod oblivious_shaper;
+#[forbid(unsafe_code)]
 pub mod proxy;
 #[forbid(unsafe_code)]
 pub mod udp_lb;
@@ -29,6 +31,10 @@ pub use error::ProxyError;
 pub use lb::{
     is_retry_safe, spawn_health_probes, BackendLease, BackendStats, BulkheadGuard,
     HealthCheckConfig, LbStrategy, RouteBulkhead, UpstreamPool, UpstreamPoolConfig, UpstreamTarget,
+};
+pub use oblivious_shaper::{
+    ObliviousShaper, ObliviousShaperSnapshot, ObliviousShaperStats, ShaperSettings,
+    MAX_COVER_BW_RATIO,
 };
 pub use proxy::{ProxyHandle, ProxyServer, ProxyStats, StatsSnapshot};
 pub use ratelimit::{ConnGuard, IpConnLimiter, RateLimiter, TrustedProxyNet};

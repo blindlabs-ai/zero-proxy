@@ -11,8 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zero_proxy::acme::{base64_encode, hex_encode, parse_json, sha256, JsonValue};
-use zero_proxy::tls::{cert_spki_sha256_b64, reset_signal_flags};
+use zero_proxy::acme::{
+    base64_encode, build_new_order_payload, hex_encode, parse_json, sha256, JsonValue,
+};
+use zero_proxy::tls::{
+    cert_spki_sha256_b64, reset_signal_flags, verify_csr_der_curve, EcCurve, EcKey, EcP256Key,
+};
 use zero_proxy::{
     CliAction, ProxyConfig, ProxyHandle, ProxyServer, TlsClientStream, TlsMinVersion,
 };
@@ -1515,4 +1519,297 @@ fn e2e_mitm_hardening_integrity_hsts_redirects_and_host_isolation() {
     assert_eq!(pst_404, 404);
     assert!(!phead_404.contains("Strict-Transport-Security:"));
     assert!(phead_404.contains(perm_expected));
+}
+
+fn run_mock_acme_p384_case(
+    label: &'static str,
+    domain: &str,
+    cert_dir: &Path,
+    ca_cert: &Path,
+    ca_key: &Path,
+    acme_profile: Option<&str>,
+    expected_acct_alg: &str,
+    expected_acct_crv: &str,
+    expected_sig_len: usize,
+) {
+    let tmp = TempDir::new(label);
+    let upstream = MockUpstream::start(label, 0, None);
+    let acme_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock acme");
+    let acme_addr = acme_listener.local_addr().expect("acme addr");
+
+    let mut cfg = ProxyConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        http_listen: Some("127.0.0.1:0".parse().expect("http_listen")),
+        cert_dir: Some(cert_dir.to_path_buf()),
+        acme_email: Some("ops@blindlabs.ai".to_owned()),
+        acme_directory: format!("http://{}/directory", acme_addr),
+        acme_profile: acme_profile.map(str::to_owned),
+        acme_check_interval_secs: 3600,
+        ..ProxyConfig::default()
+    };
+    cfg.add_acme_domain(domain).expect("acme domain");
+    cfg.add_route_spec(&format!("/ping/={}", upstream.addr))
+        .expect("route");
+
+    let server = ProxyServer::bind(cfg).expect("bind acme proxy");
+    let tls_addr = server.local_addr();
+    let http_addr = server.http_local_addr().expect("http_listen addr");
+    let handle = server.handle();
+
+    let acme_stop = Arc::new(AtomicBool::new(false));
+    let acme_stop_c = Arc::clone(&acme_stop);
+    let order_checked = Arc::new(AtomicBool::new(false));
+    let order_checked_c = Arc::clone(&order_checked);
+    let csr_checked = Arc::new(AtomicBool::new(false));
+    let csr_checked_c = Arc::clone(&csr_checked);
+
+    let work_dir = tmp.path().to_path_buf();
+    let ca_cert_c = ca_cert.to_path_buf();
+    let ca_key_c = ca_key.to_path_buf();
+    let domain_owned = domain.to_owned();
+    let profile_owned = acme_profile.map(str::to_owned);
+    let expected_alg_owned = expected_acct_alg.to_owned();
+    let expected_crv_owned = expected_acct_crv.to_owned();
+    let token = format!("Token_{}_MtcP384", label);
+    let token_owned = token.clone();
+
+    let acme_thread = thread::spawn(move || {
+        let authz_valid = Arc::new(AtomicBool::new(false));
+        let issued_pem: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let nonce_seq = AtomicU64::new(1);
+
+        for incoming in acme_listener.incoming() {
+            if acme_stop_c.load(Ordering::Acquire) {
+                break;
+            }
+            let mut stream = match incoming {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            if acme_stop_c.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+            let Some((method, path, body)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            let next_nonce = format!("nonce-{}", nonce_seq.fetch_add(1, Ordering::Relaxed));
+            let base = format!("http://{}", acme_addr);
+
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/directory") => {
+                    let json = format!(
+                        "{{\"newNonce\":\"{b}/new-nonce\",\"newAccount\":\"{b}/new-acct\",\"newOrder\":\"{b}/new-order\"}}",
+                        b = base
+                    );
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/json", &next_nonce, None, json.as_bytes());
+                }
+                ("HEAD", "/new-nonce") => {
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/json", &next_nonce, None, b"");
+                }
+                ("POST", "/new-acct") => {
+                    let jws = parse_json(std::str::from_utf8(&body).expect("acct utf8")).expect("acct jws");
+                    let prot_bytes = base64url_decode(jws.get_str("protected").expect("prot"));
+                    let prot = parse_json(std::str::from_utf8(&prot_bytes).expect("prot utf8")).expect("prot json");
+                    assert_eq!(prot.get_str("alg"), Some(expected_alg_owned.as_str()));
+                    let jwk = prot.get("jwk").expect("jwk in newAccount");
+                    assert_eq!(jwk.get_str("crv"), Some(expected_crv_owned.as_str()));
+                    let sig = base64url_decode(jws.get_str("signature").expect("sig"));
+                    assert_eq!(sig.len(), expected_sig_len);
+
+                    let loc = format!("{}/acct/1", base);
+                    write_mock_acme_resp(&mut stream, "201 Created", "application/json", &next_nonce, Some(&loc), b"{\"status\":\"valid\"}");
+                }
+                ("POST", "/new-order") => {
+                    let jws = parse_json(std::str::from_utf8(&body).expect("order utf8")).expect("order jws");
+                    let prot_bytes = base64url_decode(jws.get_str("protected").expect("prot"));
+                    let prot = parse_json(std::str::from_utf8(&prot_bytes).expect("prot utf8")).expect("prot json");
+                    assert_eq!(prot.get_str("alg"), Some(expected_alg_owned.as_str()));
+                    let sig = base64url_decode(jws.get_str("signature").expect("sig"));
+                    assert_eq!(sig.len(), expected_sig_len);
+
+                    let payload_bytes = base64url_decode(jws.get_str("payload").expect("payload"));
+                    let payload_str = std::str::from_utf8(&payload_bytes).expect("payload utf8");
+                    let payload_json = parse_json(payload_str).expect("order payload json");
+                    match profile_owned.as_deref() {
+                        Some(prof) => {
+                            assert_eq!(payload_json.get_str("profile"), Some(prof));
+                            let without = build_new_order_payload(&[domain_owned.clone()], None);
+                            assert_ne!(payload_str, without);
+                        }
+                        None => {
+                            assert!(payload_json.get("profile").is_none());
+                            let with_mtc = build_new_order_payload(&[domain_owned.clone()], Some("mtc"));
+                            assert_ne!(payload_str, with_mtc);
+                        }
+                    }
+                    order_checked_c.store(true, Ordering::Release);
+
+                    let loc = format!("{}/order/1", base);
+                    let json = format!(
+                        "{{\"status\":\"pending\",\"authorizations\":[\"{b}/authz/1\"],\"finalize\":\"{b}/finalize/1\"}}",
+                        b = base
+                    );
+                    write_mock_acme_resp(&mut stream, "201 Created", "application/json", &next_nonce, Some(&loc), json.as_bytes());
+                }
+                ("POST", "/authz/1") => {
+                    let st = if authz_valid.load(Ordering::Acquire) { "valid" } else { "pending" };
+                    let json = format!(
+                        "{{\"status\":\"{}\",\"challenges\":[{{\"type\":\"http-01\",\"token\":\"{}\",\"url\":\"{}/chal/1\"}}]}}",
+                        st, token_owned, base
+                    );
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/json", &next_nonce, None, json.as_bytes());
+                }
+                ("POST", "/chal/1") => {
+                    let req = format!(
+                        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                        token_owned, domain_owned
+                    );
+                    let (ch_status, _, _) = send_plain_http(http_addr, req.as_bytes());
+                    assert_eq!(ch_status, 200);
+                    authz_valid.store(true, Ordering::Release);
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/json", &next_nonce, None, b"{\"status\":\"valid\"}");
+                }
+                ("POST", "/finalize/1") => {
+                    let jws = parse_json(std::str::from_utf8(&body).expect("fin utf8")).expect("fin jws");
+                    let payload_bytes = base64url_decode(jws.get_str("payload").expect("payload"));
+                    let payload_json = parse_json(std::str::from_utf8(&payload_bytes).expect("utf8")).expect("fin payload");
+                    let csr_der = base64url_decode(payload_json.get_str("csr").expect("csr"));
+
+                    // Leaf CSR MUST strictly use CNSA 1.0 P-384 (NID_secp384r1 = 715), never P-256 (415).
+                    let csr_curve = verify_csr_der_curve(&csr_der).expect("verify CSR DER via OpenSSL FFI");
+                    assert_eq!(csr_curve, EcCurve::P384);
+                    assert_eq!(csr_curve.nid(), 715);
+                    assert_ne!(csr_curve.nid(), 415);
+
+                    let csr_path = work_dir.join("req.csr.der");
+                    let leaf_path = work_dir.join("issued_leaf.pem");
+                    fs::write(&csr_path, &csr_der).expect("write csr der");
+
+                    let req_inspect = Command::new("openssl")
+                        .args(["req", "-inform", "DER", "-in", csr_path.to_str().expect("csr path"), "-verify", "-text", "-noout"])
+                        .output()
+                        .expect("openssl req inspect");
+                    assert!(req_inspect.status.success());
+                    let req_txt = String::from_utf8_lossy(&req_inspect.stdout);
+                    assert!(req_txt.contains("secp384r1"), "expected secp384r1 in CSR: {}", req_txt);
+                    assert!(req_txt.contains("ecdsa-with-SHA384"), "expected SHA384 in CSR: {}", req_txt);
+                    csr_checked_c.store(true, Ordering::Release);
+
+                    let out = Command::new("openssl")
+                        .args([
+                            "x509", "-req", "-inform", "DER",
+                            "-in", csr_path.to_str().expect("csr"),
+                            "-CA", ca_cert_c.to_str().expect("ca cert"),
+                            "-CAkey", ca_key_c.to_str().expect("ca key"),
+                            "-CAcreateserial", "-days", "90",
+                            "-copy_extensions", "copy",
+                            "-out", leaf_path.to_str().expect("leaf"),
+                        ])
+                        .output()
+                        .expect("openssl x509 -req");
+                    assert!(out.status.success(), "openssl x509 failed: {}", String::from_utf8_lossy(&out.stderr));
+
+                    let mut chain = fs::read(&leaf_path).expect("read issued leaf");
+                    chain.extend_from_slice(&fs::read(&ca_cert_c).expect("read ca pem"));
+                    *issued_pem.lock().expect("lock") = Some(chain);
+
+                    let json = format!("{{\"status\":\"valid\",\"certificate\":\"{}/cert/1\"}}", base);
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/json", &next_nonce, None, json.as_bytes());
+                }
+                ("POST", "/cert/1") => {
+                    let pem = issued_pem.lock().expect("lock").clone().expect("issued cert");
+                    write_mock_acme_resp(&mut stream, "200 OK", "application/pem-certificate-chain", &next_nonce, None, &pem);
+                }
+                _ => {
+                    write_mock_acme_resp(&mut stream, "404 Not Found", "text/plain", &next_nonce, None, b"not found");
+                }
+            }
+        }
+    });
+
+    let proxy_join = thread::spawn(move || {
+        server.run().expect("acme proxy run");
+    });
+
+    let tls_store = handle.tls_store().expect("tls_store");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tls_store.has_certs() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(tls_store.has_certs(), "ACME cert install timeout");
+    assert!(order_checked.load(Ordering::Acquire));
+    assert!(csr_checked.load(Ordering::Acquire));
+
+    let host_key = EcKey::from_pem(&fs::read(cert_dir.join(domain).join("privkey.pem")).expect("read leaf key"))
+        .expect("reload leaf key");
+    assert_eq!(host_key.curve(), EcCurve::P384);
+
+    let (status, _, _, proto, cn, _) = send_tls_http(
+        tls_addr,
+        domain,
+        Some(ca_cert),
+        format!("GET /ping/ok HTTP/1.1\r\nHost: {}\r\n\r\n", domain).as_bytes(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(proto.as_deref(), Some("TLSv1.3"));
+    assert_eq!(cn.as_deref(), Some(domain));
+
+    handle.stop();
+    proxy_join.join().expect("proxy join");
+    acme_stop.store(true, Ordering::Release);
+    let _ = TcpStream::connect_timeout(&acme_addr, Duration::from_millis(50));
+    acme_thread.join().expect("acme thread join");
+}
+
+#[test]
+fn e2e_acme_p384_default_mtc_profile_and_legacy_p256_account_compat() {
+    let root = TempDir::new("acme_p384_mtc");
+    let (ca_cert, ca_key) = generate_ca_cert(root.path());
+
+    // 1. Cold ACME with --acme-profile mtc: P-384 ES384 account + "profile":"mtc" + P-384 SHA-384 CSR.
+    let cert_dir_mtc = root.path().join("certs_mtc");
+    fs::create_dir_all(&cert_dir_mtc).expect("create certs_mtc");
+    run_mock_acme_p384_case(
+        "mtc",
+        "mtc.acme.test",
+        &cert_dir_mtc,
+        &ca_cert,
+        &ca_key,
+        Some("mtc"),
+        "ES384",
+        "P-384",
+        96,
+    );
+    let persisted_acct = EcKey::from_pem(&fs::read(cert_dir_mtc.join("account.key")).expect("read acct"))
+        .expect("reload P-384 account key");
+    assert_eq!(persisted_acct.curve(), EcCurve::P384);
+
+    // 2. Pre-existing legacy P-256 account.key + profile None: signs ES256 (64B), omits "profile",
+    //    yet newly issued server leaf CSR & privkey.pem are STILL strictly P-384!
+    let cert_dir_legacy = root.path().join("certs_legacy");
+    fs::create_dir_all(&cert_dir_legacy).expect("create certs_legacy");
+    let legacy_acct_pem = EcP256Key::generate().expect("gen legacy P-256").to_pem().expect("legacy pem");
+    fs::write(cert_dir_legacy.join("account.key"), &legacy_acct_pem).expect("write legacy account.key");
+    run_mock_acme_p384_case(
+        "legacy",
+        "legacy.acme.test",
+        &cert_dir_legacy,
+        &ca_cert,
+        &ca_key,
+        None,
+        "ES256",
+        "P-256",
+        64,
+    );
+
+    // 3. Unsupported curve (secp521r1) must fail closed on EcKey::from_pem.
+    let p521_out = Command::new("openssl")
+        .args(["ecparam", "-name", "secp521r1", "-genkey", "-noout"])
+        .output()
+        .expect("openssl gen secp521r1");
+    assert!(p521_out.status.success());
+    assert!(EcKey::from_pem(&p521_out.stdout).is_err());
 }

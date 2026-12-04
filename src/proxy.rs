@@ -32,6 +32,10 @@ use crate::lb::{
     is_retry_safe, spawn_health_probes, BackendLease, BackendStats, HealthCheckConfig,
     RouteBulkhead, UpstreamPool, UpstreamPoolConfig, UpstreamTarget,
 };
+use crate::oblivious_shaper::{
+    append_oblivious_shaper_prometheus, resolve_cover_target, ObliviousShaper,
+    ObliviousShaperSnapshot, ShaperUpstreamTimeouts, ShapedUpstreamRequest,
+};
 use crate::ratelimit::{
     extract_client_ip, parse_cidr, parse_proxy_v2_header, ConnGuard, IpConnLimiter, RateLimiter,
     TrustedProxyNet,
@@ -238,6 +242,7 @@ struct ProxyState {
     admin_local_addr: Option<SocketAddr>,
     udp_routes: Vec<(SocketAddr, Arc<UdpLbCounters>)>,
     udp_handles: Vec<UdpRelayHandle>,
+    oblivious_shaper: Arc<ObliviousShaper>,
 }
 
 fn read_arc_lock<T>(lock: &RwLock<Arc<T>>) -> Arc<T> {
@@ -251,6 +256,17 @@ fn write_arc_lock<T>(lock: &RwLock<Arc<T>>, next: Arc<T>) {
     match lock.write() {
         Ok(mut g) => *g = next,
         Err(poisoned) => *poisoned.into_inner() = next,
+    }
+}
+
+fn build_shaper_timeouts(cfg: &ProxyConfig) -> ShaperUpstreamTimeouts {
+    ShaperUpstreamTimeouts {
+        connect_timeout: Duration::from_millis(cfg.upstream_connect_timeout_ms),
+        ttfb_timeout: Duration::from_millis(cfg.upstream_timeout_ms),
+        stream_idle_timeout: Duration::from_millis(cfg.stream_idle_timeout_ms),
+        max_request_duration: Duration::from_millis(cfg.max_request_duration_ms),
+        max_header_bytes: cfg.max_header_bytes,
+        max_response_bytes: (cfg.max_body_bytes as usize).max(32 * 1024 * 1024),
     }
 }
 
@@ -457,6 +473,17 @@ impl ProxyState {
         write_arc_lock(&self.trusted_nets, next_nets);
         write_arc_lock(&self.route_pools, next_pools);
         write_arc_lock(&self.route_bulkheads, next_bulkheads);
+        let next_cover = resolve_cover_target(
+            &next.routes,
+            next.match_route_index_for_host(None, &next.oblivious_shaper_path),
+            &next.oblivious_shaper_path,
+        );
+        self.oblivious_shaper.reconfigure(
+            next.shaper_settings(),
+            build_shaper_timeouts(&next),
+            self.current_route_pools(),
+            next_cover,
+        )?;
         write_arc_lock(&self.config, Arc::new(next));
         self.restart_health_probes(next_pools_vec);
         self.reload_count.fetch_add(1, Ordering::AcqRel);
@@ -465,6 +492,7 @@ impl ProxyState {
 
     fn request_shutdown(&self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.oblivious_shaper.signal_stop();
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
             if let Some(http_addr) = self.http_local_addr {
                 let _ = TcpStream::connect_timeout(&http_addr, Duration::from_millis(100));
@@ -567,6 +595,11 @@ impl ProxyHandle {
     pub fn stop(&self) {
         self.state.request_shutdown();
     }
+
+    /// Returns a point-in-time telemetry snapshot for the L4 oblivious edge shaper.
+    pub fn oblivious_shaper_snapshot(&self) -> ObliviousShaperSnapshot {
+        self.state.oblivious_shaper.snapshot()
+    }
 }
 
 /// Multi-threaded, lock-free, fixed-buffer HTTP/1.1 + TLS 1.3 + ACME v2 reverse proxy server.
@@ -654,6 +687,18 @@ impl ProxyServer {
             udp_relays.push(relay);
         }
 
+        let cover_target = resolve_cover_target(
+            &config.routes,
+            config.match_route_index_for_host(None, &config.oblivious_shaper_path),
+            &config.oblivious_shaper_path,
+        );
+        let oblivious_shaper = Arc::new(ObliviousShaper::new(
+            config.shaper_settings(),
+            build_shaper_timeouts(&config),
+            Arc::clone(&route_pools),
+            cover_target,
+        ));
+
         let state = Arc::new(ProxyState {
             config: RwLock::new(Arc::new(config)),
             limiter: RwLock::new(limiter),
@@ -677,6 +722,7 @@ impl ProxyServer {
             admin_local_addr,
             udp_routes,
             udp_handles,
+            oblivious_shaper,
         });
 
         Ok(Self {
@@ -731,6 +777,7 @@ impl ProxyServer {
     pub fn run(&self) -> Result<(), ProxyError> {
         let initial_pools = (*self.state.current_route_pools()).clone();
         self.state.restart_health_probes(initial_pools);
+        self.state.oblivious_shaper.start_if_enabled()?;
 
         let http_thread = self.spawn_http_redirect_listener()?;
         let admin_thread = self.spawn_admin_listener()?;
@@ -803,6 +850,7 @@ impl ProxyServer {
 
         // Ensure helper listeners/threads observe shutdown and exit cleanly.
         self.state.request_shutdown();
+        self.state.oblivious_shaper.stop_and_join();
         self.state.stop_health_probes();
         if let Some(h) = http_thread {
             let _ = h.join();
@@ -1406,10 +1454,12 @@ fn handle_admin_connection(stream: TcpStream, state: &ProxyState) {
     let want_prometheus = path == "/metrics/prometheus"
         || (path == "/metrics" && query.contains("format=prometheus"));
     let (status_line, content_type, body) = if want_prometheus {
+        let mut prom = render_udp_metrics_routes(&state.udp_routes);
+        append_oblivious_shaper_prometheus(&mut prom, state.oblivious_shaper.snapshot());
         (
             "200 OK",
             "text/plain; version=0.0.4; charset=utf-8",
-            render_udp_metrics_routes(&state.udp_routes),
+            prom,
         )
     } else {
         match path {
@@ -1616,9 +1666,14 @@ fn build_admin_metrics_json(state: &ProxyState) -> String {
         .as_ref()
         .map(|s| s.pqc_groups_active())
         .unwrap_or(false);
+    let shaper = state.oblivious_shaper.snapshot();
+    let acme_profile_json = match cfg.acme_profile.as_deref() {
+        Some(p) => json_escape_str(p),
+        None => "null".to_owned(),
+    };
     let _ = writeln!(
         out,
-        "],\"udp\":{{\"zero_proxy_udp_packets_in\":{},\"zero_proxy_udp_packets_out\":{},\"zero_proxy_udp_bytes_in\":{},\"zero_proxy_udp_bytes_out\":{},\"zero_proxy_udp_sessions_active\":{},\"zero_proxy_udp_drops\":{},\"zero_proxy_udp_rate_limited_drops\":{},\"zero_proxy_udp_invalid_magic_drops\":{},\"zero_proxy_udp_table_full_drops\":{},\"zero_proxy_udp_transient_send_drops\":{},\"zero_proxy_udp_backend_errors\":{}}},\"udp_routes\":[{}],\"tls\":{{\"enabled\":{},\"tls_require_pqc\":{},\"pqc_groups_active\":{}}}}}",
+        "],\"udp\":{{\"zero_proxy_udp_packets_in\":{},\"zero_proxy_udp_packets_out\":{},\"zero_proxy_udp_bytes_in\":{},\"zero_proxy_udp_bytes_out\":{},\"zero_proxy_udp_sessions_active\":{},\"zero_proxy_udp_drops\":{},\"zero_proxy_udp_rate_limited_drops\":{},\"zero_proxy_udp_invalid_magic_drops\":{},\"zero_proxy_udp_table_full_drops\":{},\"zero_proxy_udp_transient_send_drops\":{},\"zero_proxy_udp_backend_errors\":{}}},\"udp_routes\":[{}],\"tls\":{{\"enabled\":{},\"tls_require_pqc\":{},\"pqc_groups_active\":{}}},\"acme\":{{\"leaf_curve\":\"P-384\",\"profile\":{}}},\"oblivious_shaper\":{{\"zero_proxy_oblivious_shaper_enabled\":{},\"zero_proxy_oblivious_shaper_hz\":{},\"zero_proxy_oblivious_real_frames_total\":{},\"zero_proxy_oblivious_cover_frames_total\":{},\"zero_proxy_oblivious_backpressure_total\":{}}}}}",
         udp_total.packets_in,
         udp_total.packets_out,
         udp_total.bytes_in,
@@ -1633,7 +1688,13 @@ fn build_admin_metrics_json(state: &ProxyState) -> String {
         udp_routes_json,
         if tls_enabled { "true" } else { "false" },
         if tls_require_pqc { "true" } else { "false" },
-        if pqc_groups_active { "true" } else { "false" }
+        if pqc_groups_active { "true" } else { "false" },
+        acme_profile_json,
+        if shaper.enabled { 1 } else { 0 },
+        shaper.hz,
+        shaper.real_frames_total,
+        shaper.cover_frames_total,
+        shaper.backpressure_total
     );
     out
 }
@@ -1964,7 +2025,188 @@ fn handle_single_request(ctx: &mut RequestCtx<'_>) -> Result<RequestOutcome, (Pr
         is_head,
         is_websocket,
     };
+    if ctx.state.oblivious_shaper.matches_request(req_path) {
+        if is_websocket {
+            return Err((
+                ProxyError::BadRequest("websocket upgrade not supported on oblivious shaper path\n"),
+                None,
+            ));
+        }
+        return handle_shaped_route(ctx, &args);
+    }
     handle_proxied_route(ctx, &args)
+}
+
+fn decode_chunked_wire_bytes(mut src: &[u8]) -> Result<Vec<u8>, ProxyError> {
+    let mut out = Vec::new();
+    while let Some(pos) = src.windows(2).position(|w| w == b"\r\n") {
+        let hex_line = std::str::from_utf8(&src[..pos])
+            .map_err(|_| ProxyError::BadRequest("invalid chunk header\n"))?;
+        let hex_only = hex_line.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex_only, 16)
+            .map_err(|_| ProxyError::BadRequest("invalid chunk size\n"))?;
+        src = &src[pos + 2..];
+        if len == 0 {
+            break;
+        }
+        if src.len() < len {
+            return Err(ProxyError::BadRequest("truncated chunked body\n"));
+        }
+        out.extend_from_slice(&src[..len]);
+        src = &src[len..];
+        if src.starts_with(b"\r\n") {
+            src = &src[2..];
+        }
+    }
+    Ok(out)
+}
+
+fn handle_shaped_route(
+    ctx: &mut RequestCtx<'_>,
+    args: &ProxiedRouteArgs<'_>,
+) -> Result<RequestOutcome, (ProxyError, Option<u64>)> {
+    let slot = ctx.state.oblivious_shaper.try_reserve_slot().map_err(|e| {
+        let retry = if matches!(e, ProxyError::RateLimited) {
+            Some(1)
+        } else {
+            None
+        };
+        (e, retry)
+    })?;
+
+    let req_deadline = Instant::now() + Duration::from_millis(ctx.cfg.max_request_duration_ms);
+    let client_idle = Duration::from_millis(ctx.cfg.idle_timeout_ms);
+    let body_prefix = &ctx.in_buf[args.req_header_end..ctx.filled];
+    let mut pipelined_tail = Vec::new();
+    let mut body_buf = Vec::new();
+
+    if args.req_is_chunked {
+        let mut wire_buf = Vec::new();
+        let opts = StreamTimeoutOpts {
+            idle_timeout: client_idle,
+            deadline: Some(req_deadline),
+            flush_each_write: false,
+            is_response: false,
+        };
+        let (_decoded, prefix_used) = stream_chunked_body_deadline(
+            ctx.client,
+            &mut wire_buf,
+            body_prefix,
+            args.effective_max_body,
+            ctx.out_buf,
+            opts,
+        )
+        .map_err(|e| (e, None))?;
+        if prefix_used < body_prefix.len() {
+            pipelined_tail.extend_from_slice(&body_prefix[prefix_used..]);
+        }
+        body_buf = decode_chunked_wire_bytes(&wire_buf).map_err(|e| (e, None))?;
+    } else if let Some(cl) = args.req_content_length {
+        if cl > 0 {
+            let cap = usize::try_from(cl).map_err(|_| (ProxyError::PayloadTooLarge, None))?;
+            body_buf.reserve(cap);
+            let opts = StreamTimeoutOpts {
+                idle_timeout: client_idle,
+                deadline: Some(req_deadline),
+                flush_each_write: false,
+                is_response: false,
+            };
+            stream_exact_bytes_deadline(
+                ctx.client,
+                &mut body_buf,
+                body_prefix,
+                cl,
+                ctx.out_buf,
+                CopyErrors {
+                    timeout: ProxyError::IdleTimeout,
+                    eof: ProxyError::BadRequest("truncated request body\n"),
+                    write: ProxyError::UpstreamUnavailable,
+                },
+                opts,
+            )
+            .map_err(|e| (e, None))?;
+        }
+        if (body_prefix.len() as u64) > cl {
+            pipelined_tail.extend_from_slice(&body_prefix[cl as usize..]);
+        }
+    } else if !body_prefix.is_empty() {
+        pipelined_tail.extend_from_slice(body_prefix);
+    }
+
+    ctx.state
+        .stats
+        .bytes_in
+        .fetch_add(args.req_header_end as u64 + body_buf.len() as u64, Ordering::Relaxed);
+
+    let forwarded_head = ctx.out_buf[..args.req_head_len].to_vec();
+    let resp = ctx
+        .state
+        .oblivious_shaper
+        .submit_and_wait(
+            slot,
+            ShapedUpstreamRequest {
+                route_idx: args.route_idx,
+                client_ip: args.client_ip,
+                method: args.method.clone(),
+                forwarded_head,
+                body: body_buf,
+            },
+            Duration::from_millis(ctx.cfg.max_request_duration_ms),
+        )
+        .map_err(|e| (e, None))?;
+
+    let parsed = parse_response_head(&resp.raw_head, ctx.cfg.max_headers).map_err(|e| (e, None))?;
+    let is_tls = ctx.client.is_tls();
+    let keep_alive =
+        args.keep_alive_allowed && parsed.supports_keep_alive(args.is_head) && !parsed.is_switching_protocols();
+    let resp_head_len = write_forwarded_response_head_ext(
+        ctx.out_buf,
+        &parsed,
+        ForwardResponseOptions {
+            is_tls,
+            permissions_policy: args.permissions_policy,
+            request_id: Some(ctx.req_id.as_str()),
+            preserve_upgrade: false,
+            keep_alive,
+        },
+    )
+    .map_err(|e| (e, None))?;
+
+    *ctx.response_started = true;
+    ctx.client
+        .write_all(&ctx.out_buf[..resp_head_len])
+        .map_err(|e| (ProxyError::Io(e.kind()), None))?;
+    if !resp.body.is_empty() {
+        ctx.client
+            .write_all(&resp.body)
+            .map_err(|e| (ProxyError::Io(e.kind()), None))?;
+    }
+    ctx.state
+        .stats
+        .bytes_out
+        .fetch_add((resp_head_len + resp.body.len()) as u64, Ordering::Relaxed);
+    if keep_alive || parsed.is_chunked {
+        let _ = ctx.client.flush();
+    }
+
+    if keep_alive {
+        let leftover_len = pipelined_tail.len();
+        if leftover_len > 0 && leftover_len <= ctx.in_buf.len() {
+            ctx.in_buf[..leftover_len].copy_from_slice(&pipelined_tail);
+        }
+        return Ok(RequestOutcome {
+            keep_alive: true,
+            leftover_len: if leftover_len <= ctx.in_buf.len() {
+                leftover_len
+            } else {
+                0
+            },
+        });
+    }
+    Ok(RequestOutcome {
+        keep_alive: false,
+        leftover_len: 0,
+    })
 }
 
 fn compact_leftover_if_keepalive(
@@ -3754,5 +3996,22 @@ mod tests {
             .and_then(|v| v.as_array())
             .expect("bulkheads");
         assert_eq!(bulkheads.len(), 1);
+        let acme_obj = parsed.get("acme").expect("acme metrics object");
+        assert_eq!(acme_obj.get_str("leaf_curve"), Some("P-384"));
+        assert_eq!(acme_obj.get("profile"), Some(&crate::acme::JsonValue::Null));
+
+        let mut cfg_mtc = ProxyConfig {
+            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            rate_limit_rps: 0,
+            acme_profile: Some("mtc".to_owned()),
+            ..ProxyConfig::default()
+        };
+        cfg_mtc.add_route_spec("/=127.0.0.1:9001").expect("route");
+        let server_mtc = ProxyServer::bind(cfg_mtc).expect("bind mtc");
+        let parsed_mtc = parse_json(&build_admin_metrics_json(&server_mtc.state))
+            .expect("valid mtc admin metrics");
+        let acme_mtc = parsed_mtc.get("acme").expect("acme mtc metrics");
+        assert_eq!(acme_mtc.get_str("leaf_curve"), Some("P-384"));
+        assert_eq!(acme_mtc.get_str("profile"), Some("mtc"));
     }
 }

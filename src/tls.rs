@@ -8,6 +8,62 @@ use std::time::Duration;
 use crate::config::ProxyConfig;
 use crate::error::ProxyError;
 
+/// Supported ECDSA curves for ACME account keys and leaf CSRs (CNSA 1.0 P-384 default + legacy P-256).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcCurve {
+    P256,
+    P384,
+}
+
+impl EcCurve {
+    /// OpenSSL curve NID (`NID_secp384r1` = 715, `NID_X9_62_prime256v1` = 415).
+    pub const fn nid(self) -> i32 {
+        match self {
+            Self::P256 => 415,
+            Self::P384 => 715,
+        }
+    }
+
+    /// Affine coordinate length in bytes (32 for P-256, 48 for P-384).
+    pub const fn coord_len(self) -> usize {
+        match self {
+            Self::P256 => 32,
+            Self::P384 => 48,
+        }
+    }
+
+    /// IEEE P1363 `r || s` signature length in bytes (64 for ES256, 96 for ES384).
+    pub const fn sig_len(self) -> usize {
+        match self {
+            Self::P256 => 64,
+            Self::P384 => 96,
+        }
+    }
+
+    /// RFC 7518 JWK `"crv"` string.
+    pub const fn jwk_crv(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+        }
+    }
+
+    /// RFC 7518 JWS `"alg"` string.
+    pub const fn jws_alg(self) -> &'static str {
+        match self {
+            Self::P256 => "ES256",
+            Self::P384 => "ES384",
+        }
+    }
+}
+
+/// Strict PQC TLS 1.3 group list enforced when `--tls-require-pqc` is active.
+pub const TLS_STRICT_PQC_GROUPS: &str = "X25519MLKEM768:MLKEM1024";
+/// Non-strict PQC-preferred TLS group list (zero classical P-256 fallback).
+pub const TLS_COMPAT_PQC_GROUPS: &str = "X25519MLKEM768:MLKEM1024:X25519:P-384";
+/// Classical TLS group fallback list on OpenSSL < 3.5 (zero P-256).
+pub const TLS_CLASSICAL_FALLBACK_GROUPS: &str = "X25519:P-384";
+
 /// Cryptographic identity metadata extracted from a loaded leaf X.509 certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeafCertIntegrity {
@@ -64,7 +120,7 @@ pub fn match_sni_key<'a, T>(map: &'a HashMap<String, T>, host: &str) -> Option<&
 #[cfg(not(miri))]
 mod native {
     use super::{
-        match_sni_key, normalize_sni_host, LeafCertIntegrity, ProxyConfig, ProxyError,
+        match_sni_key, normalize_sni_host, EcCurve, LeafCertIntegrity, ProxyConfig, ProxyError,
         SHUTDOWN_RECEIVED, SIGHUP_RECEIVED,
     };
     use crate::acme::{base64_encode, hex_encode, sha256};
@@ -112,6 +168,7 @@ mod native {
     const NID_SUBJECT_ALT_NAME: c_int = 85;
     const NID_X9_62_ID_EC_PUBLIC_KEY: c_int = 408;
     const NID_X9_62_PRIME256V1: c_int = 415;
+    const NID_SECP384R1: c_int = 715;
     const MBSTRING_ASC: c_int = 0x1001;
 
     #[repr(C)]
@@ -315,9 +372,17 @@ mod native {
             key_name: *const c_char,
             bn: *mut *mut Bignum,
         ) -> c_int;
+        fn EVP_PKEY_is_a(pkey: *const EVP_PKEY, name: *const c_char) -> c_int;
+        fn EVP_PKEY_get_group_name(
+            pkey: *const EVP_PKEY,
+            name: *mut c_char,
+            name_sz: usize,
+            gname_len: *mut usize,
+        ) -> c_int;
         fn EVP_PKEY_free(pkey: *mut EVP_PKEY);
 
         fn EVP_sha256() -> *const EVP_MD;
+        fn EVP_sha384() -> *const EVP_MD;
         fn EVP_MD_CTX_new() -> *mut EVP_MD_CTX;
         fn EVP_MD_CTX_free(ctx: *mut EVP_MD_CTX);
         fn EVP_DigestSignInit(
@@ -371,6 +436,13 @@ mod native {
         );
         fn X509_REQ_add_extensions(req: *mut X509_REQ, exts: *const OPENSSL_STACK) -> c_int;
         fn X509_REQ_sign(x: *mut X509_REQ, pkey: *mut EVP_PKEY, md: *const EVP_MD) -> c_int;
+        fn X509_REQ_verify(a: *mut X509_REQ, r: *mut EVP_PKEY) -> c_int;
+        fn X509_REQ_get0_pubkey(req: *mut X509_REQ) -> *mut EVP_PKEY;
+        fn d2i_X509_REQ(
+            req: *mut *mut X509_REQ,
+            pp: *mut *const c_uchar,
+            len: c_long,
+        ) -> *mut X509_REQ;
         fn i2d_X509_REQ(a: *const X509_REQ, out: *mut *mut c_uchar) -> c_int;
     }
 
@@ -765,7 +837,7 @@ mod native {
     /// Configure NIST FIPS 203 ML-KEM hybrid/pure TLS 1.3 groups.
     ///
     /// When `require_pqc` is true, sets strictly `X25519MLKEM768:MLKEM1024` and fails closed if
-    /// OpenSSL rejects PQC-only groups; when false, prefers PQC with `X25519:P-256` fallback on 3.0.x.
+    /// OpenSSL rejects PQC-only groups; when false, prefers PQC with `X25519:P-384` fallback (no P-256).
     unsafe fn configure_pqc_groups(
         ctx: *mut SSL_CTX,
         require_pqc: bool,
@@ -786,12 +858,12 @@ mod native {
                 "strict PQC TLS required (X25519MLKEM768:MLKEM1024 unavailable)",
             ));
         }
-        let pqc_groups = c"X25519MLKEM768:MLKEM1024:X25519:P-256";
+        let pqc_groups = c"X25519MLKEM768:MLKEM1024:X25519:P-384";
         if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, pqc_groups.as_ptr() as *mut c_void) == 1 {
             return Ok(true);
         }
         ERR_clear_error();
-        let fallback_groups = c"X25519:P-256";
+        let fallback_groups = c"X25519:P-384";
         if SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, fallback_groups.as_ptr() as *mut c_void)
             != 1
         {
@@ -1706,15 +1778,78 @@ mod native {
         with_pem_x509(cert_pem, extract_x509_days_remaining)
     }
 
-    /// OpenSSL 3.x ECDSA P-256 (`prime256v1`) key pair for ACME ES256 JWS & PKCS#10 CSR signing.
-    pub struct EcP256Key {
-        pkey: *mut EVP_PKEY,
+    unsafe fn detect_ec_curve(pkey: *const EVP_PKEY) -> Result<EcCurve, ProxyError> {
+        if pkey.is_null() || EVP_PKEY_is_a(pkey, c"EC".as_ptr()) != 1 {
+            return Err(ProxyError::Acme("private key is not an EC key"));
+        }
+        let mut buf = [0u8; 64];
+        let mut out_len = 0usize;
+        if EVP_PKEY_get_group_name(
+            pkey,
+            buf.as_mut_ptr() as *mut c_char,
+            buf.len(),
+            &mut out_len,
+        ) != 1
+        {
+            return Err(ProxyError::Acme("failed to read EC curve group name"));
+        }
+        let end = buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(out_len.min(buf.len()));
+        let name = std::str::from_utf8(&buf[..end])
+            .map_err(|_| ProxyError::Acme("non-utf8 EC group name"))?;
+        match name {
+            "secp384r1" | "P-384" | "ansip384r1" => Ok(EcCurve::P384),
+            "prime256v1" | "P-256" | "secp256r1" => Ok(EcCurve::P256),
+            _ => Err(ProxyError::Acme(
+                "unsupported EC curve (expected P-384 or P-256)",
+            )),
+        }
     }
 
-    // SAFETY: EcP256Key owns its EVP_PKEY exclusively.
-    unsafe impl Send for EcP256Key {}
+    unsafe fn curve_md(curve: EcCurve) -> *const EVP_MD {
+        match curve {
+            EcCurve::P384 => EVP_sha384(),
+            EcCurve::P256 => EVP_sha256(),
+        }
+    }
 
-    impl Drop for EcP256Key {
+    /// Parses a DER-encoded PKCS#10 CSR, verifies its self-signature, and returns its EC curve.
+    pub fn verify_csr_der_curve(csr_der: &[u8]) -> Result<EcCurve, ProxyError> {
+        if csr_der.is_empty() {
+            return Err(ProxyError::Acme("empty CSR DER"));
+        }
+        unsafe {
+            ERR_clear_error();
+            let mut ptr = csr_der.as_ptr();
+            let req = d2i_X509_REQ(null_mut(), &mut ptr, csr_der.len() as c_long);
+            if req.is_null() {
+                return Err(ProxyError::Acme("d2i_X509_REQ failed"));
+            }
+            let pubkey = X509_REQ_get0_pubkey(req);
+            let res = if pubkey.is_null() {
+                Err(ProxyError::Acme("CSR missing public key"))
+            } else if X509_REQ_verify(req, pubkey) != 1 {
+                Err(ProxyError::Acme("CSR signature verification failed"))
+            } else {
+                detect_ec_curve(pubkey)
+            };
+            X509_REQ_free(req);
+            res
+        }
+    }
+
+    /// OpenSSL 3.x ECDSA key pair supporting CNSA 1.0 P-384 (`secp384r1`, default) and legacy P-256.
+    pub struct EcKey {
+        pkey: *mut EVP_PKEY,
+        curve: EcCurve,
+    }
+
+    // SAFETY: EcKey owns its EVP_PKEY exclusively.
+    unsafe impl Send for EcKey {}
+
+    impl Drop for EcKey {
         fn drop(&mut self) {
             unsafe {
                 EVP_PKEY_free(self.pkey);
@@ -1726,9 +1861,18 @@ mod native {
         X509_EXTENSION_free(ptr as *mut X509_EXTENSION);
     }
 
-    impl EcP256Key {
-        /// Generates a fresh ECDSA P-256 private key using OpenSSL CSPRNG.
+    impl EcKey {
+        /// Generates a fresh CNSA 1.0 ECDSA P-384 (`secp384r1`) private key using OpenSSL CSPRNG.
         pub fn generate() -> Result<Self, ProxyError> {
+            Self::generate_with_curve(EcCurve::P384)
+        }
+
+        /// Generates a fresh ECDSA private key on the requested curve (`P384` or `P256`).
+        pub fn generate_with_curve(curve: EcCurve) -> Result<Self, ProxyError> {
+            let nid = match curve {
+                EcCurve::P384 => NID_SECP384R1,
+                EcCurve::P256 => NID_X9_62_PRIME256V1,
+            };
             unsafe {
                 ERR_clear_error();
                 let pctx = EVP_PKEY_CTX_new_id(NID_X9_62_ID_EC_PUBLIC_KEY, null_mut());
@@ -1737,20 +1881,20 @@ mod native {
                 }
                 let mut pkey: *mut EVP_PKEY = null_mut();
                 let ok = EVP_PKEY_keygen_init(pctx) == 1
-                    && EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, NID_X9_62_PRIME256V1) == 1
+                    && EVP_PKEY_CTX_set_ec_paramgen_curve_nid(pctx, nid) == 1
                     && EVP_PKEY_keygen(pctx, &mut pkey) == 1;
                 EVP_PKEY_CTX_free(pctx);
                 if !ok || pkey.is_null() {
                     if !pkey.is_null() {
                         EVP_PKEY_free(pkey);
                     }
-                    return Err(ProxyError::Acme("EC P-256 key generation failed"));
+                    return Err(ProxyError::Acme("EC key generation failed"));
                 }
-                Ok(Self { pkey })
+                Ok(Self { pkey, curve })
             }
         }
 
-        /// Loads an ECDSA P-256 private key from PEM bytes.
+        /// Loads an ECDSA P-384 or legacy P-256 private key from PEM bytes (fail-closed on other curves).
         pub fn from_pem(pem: &[u8]) -> Result<Self, ProxyError> {
             let pkey = read_pem_ptr(
                 pem,
@@ -1759,7 +1903,18 @@ mod native {
                 "failed to parse private key PEM",
                 pem_read_pkey,
             )?;
-            Ok(Self { pkey })
+            match unsafe { detect_ec_curve(pkey) } {
+                Ok(curve) => Ok(Self { pkey, curve }),
+                Err(err) => {
+                    unsafe { EVP_PKEY_free(pkey) };
+                    Err(err)
+                }
+            }
+        }
+
+        /// Returns the EC curve of this key (`P384` or `P256`).
+        pub fn curve(&self) -> EcCurve {
+            self.curve
         }
 
         /// Serializes this private key to PKCS#8 PEM bytes.
@@ -1801,22 +1956,15 @@ mod native {
             }
         }
 
-        /// Extracts the 32-byte big-endian affine `(x, y)` public key coordinates for JWK.
-        pub fn public_xy(&self) -> Result<([u8; 32], [u8; 32]), ProxyError> {
+        /// Extracts big-endian affine `(x, y)` public coordinates (`48 B` for P-384, `32 B` for P-256).
+        pub fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+            let coord_len = self.curve.coord_len();
             unsafe {
                 ERR_clear_error();
                 let mut bx: *mut Bignum = null_mut();
                 let mut by: *mut Bignum = null_mut();
-                let ok_x = EVP_PKEY_get_bn_param(
-                    self.pkey,
-                    c"qx".as_ptr(),
-                    &mut bx,
-                );
-                let ok_y = EVP_PKEY_get_bn_param(
-                    self.pkey,
-                    c"qy".as_ptr(),
-                    &mut by,
-                );
+                let ok_x = EVP_PKEY_get_bn_param(self.pkey, c"qx".as_ptr(), &mut bx);
+                let ok_y = EVP_PKEY_get_bn_param(self.pkey, c"qy".as_ptr(), &mut by);
                 if ok_x != 1 || ok_y != 1 || bx.is_null() || by.is_null() {
                     if !bx.is_null() {
                         BN_free(bx);
@@ -1824,33 +1972,38 @@ mod native {
                     if !by.is_null() {
                         BN_free(by);
                     }
-                    return Err(ProxyError::Acme("failed to extract EC P-256 public coords"));
+                    return Err(ProxyError::Acme("failed to extract EC public coords"));
                 }
-                let mut x = [0u8; 32];
-                let mut y = [0u8; 32];
-                let rx = BN_bn2binpad(bx, x.as_mut_ptr(), 32);
-                let ry = BN_bn2binpad(by, y.as_mut_ptr(), 32);
+                let mut x = vec![0u8; coord_len];
+                let mut y = vec![0u8; coord_len];
+                let rx = BN_bn2binpad(bx, x.as_mut_ptr(), coord_len as c_int);
+                let ry = BN_bn2binpad(by, y.as_mut_ptr(), coord_len as c_int);
                 BN_free(bx);
                 BN_free(by);
-                if rx != 32 || ry != 32 {
+                if rx != coord_len as c_int || ry != coord_len as c_int {
                     return Err(ProxyError::Acme("BN_bn2binpad failed for EC coords"));
                 }
                 Ok((x, y))
             }
         }
 
-        /// Signs `data` with ECDSA P-256 + SHA-256 and returns the 64-byte IEEE P1363 `(r || s)`
-        /// signature required by JWS `ES256` (RFC 7515).
-        pub fn sign_es256(&self, data: &[u8]) -> Result<[u8; 64], ProxyError> {
+        /// Signs `data` with the curve's matching digest (`SHA-384` -> 96-byte `ES384` for P-384,
+        /// `SHA-256` -> 64-byte `ES256` for P-256) in IEEE P1363 `(r || s)` format (RFC 7515).
+        pub fn sign_jws(&self, data: &[u8]) -> Result<Vec<u8>, ProxyError> {
+            let coord_len = self.curve.coord_len();
             unsafe {
                 ERR_clear_error();
                 let md_ctx = EVP_MD_CTX_new();
                 if md_ctx.is_null() {
                     return Err(ProxyError::Acme("EVP_MD_CTX_new failed"));
                 }
-                let init_ok =
-                    EVP_DigestSignInit(md_ctx, null_mut(), EVP_sha256(), null_mut(), self.pkey)
-                        == 1;
+                let init_ok = EVP_DigestSignInit(
+                    md_ctx,
+                    null_mut(),
+                    curve_md(self.curve),
+                    null_mut(),
+                    self.pkey,
+                ) == 1;
                 let upd_ok = init_ok
                     && EVP_DigestSignUpdate(md_ctx, data.as_ptr() as *const c_void, data.len())
                         == 1;
@@ -1872,12 +2025,16 @@ mod native {
                 let mut r: *const Bignum = null();
                 let mut s: *const Bignum = null();
                 ECDSA_SIG_get0(sig, &mut r, &mut s);
-                let mut out = [0u8; 64];
-                let ok_r = !r.is_null() && BN_bn2binpad(r, out[..32].as_mut_ptr(), 32) == 32;
-                let ok_s = !s.is_null() && BN_bn2binpad(s, out[32..].as_mut_ptr(), 32) == 32;
+                let mut out = vec![0u8; coord_len * 2];
+                let ok_r = !r.is_null()
+                    && BN_bn2binpad(r, out[..coord_len].as_mut_ptr(), coord_len as c_int)
+                        == coord_len as c_int;
+                let ok_s = !s.is_null()
+                    && BN_bn2binpad(s, out[coord_len..].as_mut_ptr(), coord_len as c_int)
+                        == coord_len as c_int;
                 ECDSA_SIG_free(sig);
                 if !ok_r || !ok_s {
-                    return Err(ProxyError::Acme("failed to encode ES256 r||s"));
+                    return Err(ProxyError::Acme("failed to encode ECDSA r||s"));
                 }
                 Ok(out)
             }
@@ -1951,7 +2108,7 @@ mod native {
                     }
                 }
                 if ok {
-                    ok = X509_REQ_sign(req, self.pkey, EVP_sha256()) > 0;
+                    ok = X509_REQ_sign(req, self.pkey, curve_md(self.curve)) > 0;
                 }
                 if !ok {
                     X509_REQ_free(req);
@@ -1974,6 +2131,57 @@ mod native {
         }
     }
 
+    /// Alias for CNSA 1.0 P-384 `EcKey`.
+    pub type EcP384Key = EcKey;
+
+    /// Backward-compatible ECDSA P-256 (`prime256v1`) key wrapper preserving fixed-size helpers.
+    pub struct EcP256Key(EcKey);
+
+    impl EcP256Key {
+        /// Generates a fresh ECDSA P-256 private key using OpenSSL CSPRNG.
+        pub fn generate() -> Result<Self, ProxyError> {
+            EcKey::generate_with_curve(EcCurve::P256).map(Self)
+        }
+
+        /// Loads an ECDSA P-256 private key from PEM bytes (rejecting non-P-256 keys).
+        pub fn from_pem(pem: &[u8]) -> Result<Self, ProxyError> {
+            let key = EcKey::from_pem(pem)?;
+            if key.curve() != EcCurve::P256 {
+                return Err(ProxyError::Acme("expected EC P-256 private key"));
+            }
+            Ok(Self(key))
+        }
+
+        /// Serializes this private key to PKCS#8 PEM bytes.
+        pub fn to_pem(&self) -> Result<Vec<u8>, ProxyError> {
+            self.0.to_pem()
+        }
+
+        /// Extracts the 32-byte big-endian affine `(x, y)` public key coordinates for JWK.
+        pub fn public_xy(&self) -> Result<([u8; 32], [u8; 32]), ProxyError> {
+            let (xv, yv) = self.0.public_xy_bytes()?;
+            let x: [u8; 32] = xv
+                .try_into()
+                .map_err(|_| ProxyError::Acme("unexpected P-256 x coord len"))?;
+            let y: [u8; 32] = yv
+                .try_into()
+                .map_err(|_| ProxyError::Acme("unexpected P-256 y coord len"))?;
+            Ok((x, y))
+        }
+
+        /// Signs `data` with ECDSA P-256 + SHA-256 and returns the 64-byte IEEE P1363 `(r || s)`.
+        pub fn sign_es256(&self, data: &[u8]) -> Result<[u8; 64], ProxyError> {
+            let sig = self.0.sign_jws(data)?;
+            sig.try_into()
+                .map_err(|_| ProxyError::Acme("unexpected ES256 signature len"))
+        }
+
+        /// Builds a DER-encoded PKCS#10 Certificate Signing Request with `CN` and `SAN` extensions.
+        pub fn create_csr_der(&self, domains: &[String]) -> Result<Vec<u8>, ProxyError> {
+            self.0.create_csr_der(domains)
+        }
+    }
+
     // Keep unused-import-free verification of c_ulong compatibility on Linux.
     pub fn openssl_abi_sanity() -> usize {
         std::mem::size_of::<c_ulong>()
@@ -1982,7 +2190,7 @@ mod native {
 
 #[cfg(miri)]
 mod native {
-    use super::{LeafCertIntegrity, ProxyConfig, ProxyError};
+    use super::{EcCurve, LeafCertIntegrity, ProxyConfig, ProxyError};
     use std::io::{self, Read, Write};
     use std::net::{Shutdown, TcpStream};
     use std::path::Path;
@@ -2196,6 +2404,47 @@ mod native {
         Err(ProxyError::Tls("tls disabled under miri"))
     }
 
+    pub fn verify_csr_der_curve(_csr_der: &[u8]) -> Result<EcCurve, ProxyError> {
+        Err(ProxyError::Acme("crypto disabled under miri"))
+    }
+
+    pub struct EcKey;
+    pub type EcP384Key = EcKey;
+
+    impl EcKey {
+        pub fn generate() -> Result<Self, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn generate_with_curve(_curve: EcCurve) -> Result<Self, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn from_pem(_pem: &[u8]) -> Result<Self, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn curve(&self) -> EcCurve {
+            EcCurve::P384
+        }
+
+        pub fn to_pem(&self) -> Result<Vec<u8>, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn public_xy_bytes(&self) -> Result<(Vec<u8>, Vec<u8>), ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn sign_jws(&self, _data: &[u8]) -> Result<Vec<u8>, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+
+        pub fn create_csr_der(&self, _domains: &[String]) -> Result<Vec<u8>, ProxyError> {
+            Err(ProxyError::Acme("crypto disabled under miri"))
+        }
+    }
+
     pub struct EcP256Key;
 
     impl EcP256Key {
@@ -2231,8 +2480,8 @@ mod native {
 
 pub use native::{
     cert_common_name, cert_days_until_expiry, cert_spki_sha256_b64, install_signal_handlers,
-    openssl_abi_sanity, pqc_tls_groups_supported, EcP256Key, TlsCertStore, TlsClientStream,
-    TlsServerStream,
+    openssl_abi_sanity, pqc_tls_groups_supported, verify_csr_der_curve, EcKey, EcP256Key,
+    EcP384Key, TlsCertStore, TlsClientStream, TlsServerStream,
 };
 
 /// Unified client stream abstraction over plaintext TCP and OpenSSL TLS 1.2+/1.3.
@@ -2378,5 +2627,65 @@ mod tests {
         assert!(csr.len() > 100);
         // DER SEQUENCE tag = 0x30.
         assert_eq!(csr[0], 0x30);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn openssl_ec_p384_default_keygen_sign_csr_and_legacy_p256_pem_compat() {
+        assert!(!TLS_STRICT_PQC_GROUPS.contains("P-256"));
+        assert!(!TLS_COMPAT_PQC_GROUPS.contains("P-256"));
+        assert!(!TLS_CLASSICAL_FALLBACK_GROUPS.contains("P-256"));
+        assert!(TLS_COMPAT_PQC_GROUPS.contains("P-384"));
+        assert!(TLS_CLASSICAL_FALLBACK_GROUPS.contains("P-384"));
+
+        // Default EcKey::generate() MUST be CNSA 1.0 P-384 (NID_secp384r1 = 715).
+        let p384 = EcKey::generate().expect("generate default P-384 key");
+        assert_eq!(p384.curve(), EcCurve::P384);
+        assert_eq!(p384.curve().nid(), 715);
+        assert_ne!(p384.curve().nid(), 415);
+
+        let pem384 = p384.to_pem().expect("export P-384 PEM");
+        let reloaded384 = EcKey::from_pem(&pem384).expect("reload P-384 PEM");
+        assert_eq!(reloaded384.curve(), EcCurve::P384);
+
+        let (x384, y384) = p384.public_xy_bytes().expect("P-384 coords");
+        let (rx384, ry384) = reloaded384.public_xy_bytes().expect("reloaded P-384 coords");
+        assert_eq!(x384.len(), 48);
+        assert_eq!(y384.len(), 48);
+        assert_eq!((x384, y384), (rx384, ry384));
+
+        let sig384 = p384.sign_jws(b"acme-es384-signing-input").expect("ES384 sign");
+        assert_eq!(sig384.len(), 96);
+        assert!(sig384.iter().any(|&b| b != 0));
+
+        let mut csr384 = p384
+            .create_csr_der(&["blindlabs.ai".to_owned(), "api.blindlabs.ai".to_owned()])
+            .expect("create P-384 CSR DER");
+        assert_eq!(csr384[0], 0x30);
+        let csr_curve = verify_csr_der_curve(&csr384).expect("verify P-384 CSR signature");
+        assert_eq!(csr_curve, EcCurve::P384);
+        assert_eq!(csr_curve.nid(), 715);
+        assert_ne!(csr_curve.nid(), 415);
+
+        // Counterfactual 1-bit tamper on CSR signature must fail verification.
+        let last_idx = csr384.len() - 1;
+        csr384[last_idx] ^= 0x01;
+        assert!(verify_csr_der_curve(&csr384).is_err());
+
+        // Legacy persisted P-256 PEM must load via EcKey::from_pem as EcCurve::P256 (ES256).
+        let legacy_p256 = EcP256Key::generate().expect("generate legacy P-256");
+        let legacy_pem = legacy_p256.to_pem().expect("export legacy P-256 PEM");
+        let loaded_legacy = EcKey::from_pem(&legacy_pem).expect("auto-detect legacy P-256 PEM");
+        assert_eq!(loaded_legacy.curve(), EcCurve::P256);
+        assert_eq!(loaded_legacy.curve().nid(), 415);
+        let (lx, ly) = loaded_legacy.public_xy_bytes().expect("P-256 coords");
+        assert_eq!(lx.len(), 32);
+        assert_eq!(ly.len(), 32);
+        let lsig = loaded_legacy.sign_jws(b"legacy-es256").expect("ES256 sign");
+        assert_eq!(lsig.len(), 64);
+
+        // Fail closed when passing a P-384 key to EcP256Key::from_pem or empty PEM to EcKey::from_pem.
+        assert!(EcP256Key::from_pem(&pem384).is_err());
+        assert!(EcKey::from_pem(b"").is_err());
     }
 }

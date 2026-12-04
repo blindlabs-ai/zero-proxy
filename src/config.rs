@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::ProxyError;
 use crate::lb::{validate_health_header, LbStrategy};
+use crate::oblivious_shaper::{
+    ShaperSettings, DEFAULT_OBLIVIOUS_COVER_CAP, DEFAULT_OBLIVIOUS_FRAME_BYTES,
+    DEFAULT_OBLIVIOUS_QUEUE_CAP, DEFAULT_OBLIVIOUS_SHAPER_HZ, DEFAULT_OBLIVIOUS_SHAPER_PATH,
+};
 use crate::ratelimit::{parse_cidr, MAX_BURST_TOKENS};
 
 /// Hard ceiling for the reusable fixed header/stream buffer (`64 KiB`).
@@ -157,7 +161,7 @@ pub struct RouteMatch<'a> {
 }
 
 /// Action returned by CLI parsing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
     Help,
     Run(Box<ProxyConfig>),
@@ -172,7 +176,7 @@ pub struct HostRateLimit {
 }
 
 /// Complete validated runtime configuration for `zero-proxy`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct ProxyConfig {
     pub listen: SocketAddr,
     pub http_listen: Option<SocketAddr>,
@@ -202,6 +206,7 @@ pub struct ProxyConfig {
     pub acme_domains: Vec<String>,
     pub acme_email: Option<String>,
     pub acme_directory: String,
+    pub acme_profile: Option<String>,
     pub acme_ca_cert: Option<PathBuf>,
     pub acme_renew_days: u32,
     pub acme_check_interval_secs: u64,
@@ -228,6 +233,12 @@ pub struct ProxyConfig {
     pub max_connections: usize,
     pub max_conns_per_ip: u32,
     pub max_headers: usize,
+    pub oblivious_shaper_hz: f64,
+    pub oblivious_shaper_frame_bytes: usize,
+    pub oblivious_cover_cap: f64,
+    pub oblivious_queue_cap: usize,
+    pub oblivious_shaper_path: String,
+    pub oblivious_poisson_jitter: bool,
 }
 
 impl fmt::Debug for ProxyConfig {
@@ -250,6 +261,7 @@ impl fmt::Debug for ProxyConfig {
             .field("admin_listen", &self.admin_listen)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("tls_require_pqc", &self.tls_require_pqc)
+            .field("acme_profile", &self.acme_profile)
             .field("lb_strategy", &self.lb_strategy)
             .field("health_check_path", &self.health_check_path)
             .field("health_check_header", &redacted_health_header)
@@ -257,6 +269,15 @@ impl fmt::Debug for ProxyConfig {
             .field("rate_limit_rps", &self.rate_limit_rps)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("rate_limit_shards", &self.rate_limit_shards)
+            .field("oblivious_shaper_hz", &self.oblivious_shaper_hz)
+            .field(
+                "oblivious_shaper_frame_bytes",
+                &self.oblivious_shaper_frame_bytes,
+            )
+            .field("oblivious_cover_cap", &self.oblivious_cover_cap)
+            .field("oblivious_queue_cap", &self.oblivious_queue_cap)
+            .field("oblivious_shaper_path", &self.oblivious_shaper_path)
+            .field("oblivious_poisson_jitter", &self.oblivious_poisson_jitter)
             .finish_non_exhaustive()
     }
 }
@@ -291,6 +312,7 @@ impl Default for ProxyConfig {
             acme_domains: Vec::new(),
             acme_email: None,
             acme_directory: DEFAULT_ACME_DIRECTORY.to_owned(),
+            acme_profile: None,
             acme_ca_cert: None,
             acme_renew_days: DEFAULT_ACME_RENEW_DAYS,
             acme_check_interval_secs: DEFAULT_ACME_CHECK_INTERVAL_SECS,
@@ -317,6 +339,12 @@ impl Default for ProxyConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
             max_headers: MAX_HEADERS_CAP,
+            oblivious_shaper_hz: DEFAULT_OBLIVIOUS_SHAPER_HZ,
+            oblivious_shaper_frame_bytes: DEFAULT_OBLIVIOUS_FRAME_BYTES,
+            oblivious_cover_cap: DEFAULT_OBLIVIOUS_COVER_CAP,
+            oblivious_queue_cap: DEFAULT_OBLIVIOUS_QUEUE_CAP,
+            oblivious_shaper_path: DEFAULT_OBLIVIOUS_SHAPER_PATH.to_owned(),
+            oblivious_poisson_jitter: true,
         }
     }
 }
@@ -413,6 +441,7 @@ impl ProxyConfig {
                 "--acme-domain" => cfg.add_acme_domain(val)?,
                 "--acme-email" => cfg.acme_email = Some(val.to_owned()),
                 "--acme-directory" => cfg.acme_directory = validate_http_url(val)?,
+                "--acme-profile" => cfg.acme_profile = Some(validate_acme_profile(val)?),
                 "--acme-ca-cert" => cfg.acme_ca_cert = Some(PathBuf::from(val)),
                 "--acme-renew-days" => {
                     cfg.acme_renew_days = parse_u32(val, "invalid --acme-renew-days")?;
@@ -497,6 +526,26 @@ impl ProxyConfig {
                 }
                 "--max-headers" => {
                     cfg.max_headers = parse_usize(val, "invalid --max-headers")?;
+                }
+                "--oblivious-shaper-hz" => {
+                    cfg.oblivious_shaper_hz = parse_f64(val, "invalid --oblivious-shaper-hz")?;
+                }
+                "--oblivious-shaper-frame-bytes" => {
+                    cfg.oblivious_shaper_frame_bytes =
+                        parse_usize(val, "invalid --oblivious-shaper-frame-bytes")?;
+                }
+                "--oblivious-cover-cap" => {
+                    cfg.oblivious_cover_cap = parse_f64(val, "invalid --oblivious-cover-cap")?;
+                }
+                "--oblivious-queue-cap" => {
+                    cfg.oblivious_queue_cap = parse_usize(val, "invalid --oblivious-queue-cap")?;
+                }
+                "--oblivious-shaper-path" => {
+                    cfg.oblivious_shaper_path = val.trim().to_owned();
+                }
+                "--oblivious-poisson-jitter" => {
+                    cfg.oblivious_poisson_jitter =
+                        parse_bool_strict(val, "invalid --oblivious-poisson-jitter")?;
                 }
                 _ => return Err(ProxyError::Config("unknown CLI flag")),
             }
@@ -657,6 +706,7 @@ impl ProxyConfig {
                 "acme_domain" => self.add_acme_domain(val)?,
                 "acme_email" => self.acme_email = Some(val.to_owned()),
                 "acme_directory" => self.acme_directory = validate_http_url(val)?,
+                "acme_profile" => self.acme_profile = Some(validate_acme_profile(val)?),
                 "acme_ca_cert" => self.acme_ca_cert = Some(PathBuf::from(val)),
                 "acme_renew_days" => {
                     self.acme_renew_days = parse_u32(val, "invalid acme_renew_days")?;
@@ -740,6 +790,26 @@ impl ProxyConfig {
                     self.max_conns_per_ip = parse_u32(val, "invalid max_conns_per_ip")?;
                 }
                 "max_headers" => self.max_headers = parse_usize(val, "invalid max_headers")?,
+                "oblivious_shaper_hz" => {
+                    self.oblivious_shaper_hz = parse_f64(val, "invalid oblivious_shaper_hz")?;
+                }
+                "oblivious_shaper_frame_bytes" => {
+                    self.oblivious_shaper_frame_bytes =
+                        parse_usize(val, "invalid oblivious_shaper_frame_bytes")?;
+                }
+                "oblivious_cover_cap" => {
+                    self.oblivious_cover_cap = parse_f64(val, "invalid oblivious_cover_cap")?;
+                }
+                "oblivious_queue_cap" => {
+                    self.oblivious_queue_cap = parse_usize(val, "invalid oblivious_queue_cap")?;
+                }
+                "oblivious_shaper_path" => {
+                    self.oblivious_shaper_path = val.trim().to_owned();
+                }
+                "oblivious_poisson_jitter" => {
+                    self.oblivious_poisson_jitter =
+                        parse_bool_strict(val, "invalid oblivious_poisson_jitter")?;
+                }
                 _ => return Err(ProxyError::Config("unknown config key")),
             }
         }
@@ -1275,7 +1345,20 @@ impl ProxyConfig {
             &mut self.route_require_signed_slabs,
             "duplicate route_require_signed_slab prefix",
         )?;
+        self.shaper_settings().validate()?;
         Ok(())
+    }
+
+    /// Returns the validated L4 oblivious shaper configuration view.
+    pub fn shaper_settings(&self) -> ShaperSettings {
+        ShaperSettings {
+            hz: self.oblivious_shaper_hz,
+            frame_bytes: self.oblivious_shaper_frame_bytes,
+            cover_cap: self.oblivious_cover_cap,
+            queue_cap: self.oblivious_queue_cap,
+            path: self.oblivious_shaper_path.clone(),
+            poisson_jitter: self.oblivious_poisson_jitter,
+        }
     }
 
     /// Matches a request `Host` header (stripping optional `:port`) against configured `301` redirects.
@@ -1535,6 +1618,7 @@ impl ProxyConfig {
            --acme-domain <host>             ACME v2 managed domain (repeatable)\n\
            --acme-email <email>             ACME account contact email\n\
            --acme-directory <url>           ACME v2 directory URL (RFC 8555)\n\
+           --acme-profile <name>            Optional ACME order profile (e.g. tlsserver, shortlived, mtc)\n\
            --acme-ca-cert <file>            Optional custom CA PEM for ACME directory HTTPS\n\
            --acme-renew-days <days>         Renew cert when < days remain (default: 30)\n\
            --acme-check-interval-secs <s>   Renewal check interval in secs (default: 43200)\n\
@@ -1562,6 +1646,12 @@ impl ProxyConfig {
            --max-connections <n>            Max concurrent active connections (default: 1024)\n\
            --max-conns-per-ip <n>           Max concurrent connections per IP (default: 64)\n\
            --max-headers <n>                Max parsed request headers (default: 64)\n\
+           --oblivious-shaper-hz <hz>       L4 oblivious edge shaper tick rate in Hz, 0 disables (default: 0)\n\
+           --oblivious-shaper-frame-bytes <n> Fixed wire frame size in bytes (default: 4096)\n\
+           --oblivious-cover-cap <ratio>    Max cover-to-real amplification cap (default: 4.0)\n\
+           --oblivious-queue-cap <n>        Bounded FIFO queue capacity before HTTP 429 (default: 64)\n\
+           --oblivious-shaper-path <path>   Endpoint path shaped by L4 multiplexer (default: /api/v1/blind/opaque/query)\n\
+           --oblivious-poisson-jitter <b>   Use exponential Poisson pacing (default: true)\n\
            -h, --help                       Print this help message\n"
     }
 }
@@ -1805,6 +1895,20 @@ fn validate_http_url(raw: &str) -> Result<String, ProxyError> {
     )
 }
 
+fn validate_acme_profile(raw: &str) -> Result<String, ProxyError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ProxyError::Config(
+            "invalid acme_profile (expected 1..=64 ASCII [A-Za-z0-9_-])",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
 fn parse_upstream_pool(raw: &str) -> Result<Vec<(SocketAddr, u32)>, ProxyError> {
     let mut pool = Vec::new();
     for entry in raw.split(',') {
@@ -1872,6 +1976,10 @@ fn parse_u64(val: &str, msg: &'static str) -> Result<u64, ProxyError> {
 
 fn parse_usize(val: &str, msg: &'static str) -> Result<usize, ProxyError> {
     val.parse::<usize>().map_err(|_| ProxyError::Config(msg))
+}
+
+fn parse_f64(val: &str, msg: &'static str) -> Result<f64, ProxyError> {
+    val.parse::<f64>().map_err(|_| ProxyError::Config(msg))
 }
 
 #[cfg(test)]
@@ -2487,5 +2595,56 @@ mod tests {
         assert!(cfg
             .add_route_require_signed_slab_spec("/bad=maybe")
             .is_err());
+    }
+
+    #[test]
+    fn parse_acme_profile_cli_config_and_fail_closed() {
+        assert_eq!(ProxyConfig::default().acme_profile, None);
+
+        let CliAction::Run(cli_cfg) = ProxyConfig::from_args([
+            "--route",
+            "/=127.0.0.1:9000",
+            "--acme-profile",
+            "mtc",
+        ])
+        .expect("valid --acme-profile mtc")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli_cfg.acme_profile.as_deref(), Some("mtc"));
+
+        let mut kv_cfg = ProxyConfig::default();
+        let mut burst_explicit = false;
+        kv_cfg
+            .apply_config_str(
+                "route = /=127.0.0.1:9000\nacme_profile = tls_server-2027\n",
+                &mut burst_explicit,
+            )
+            .expect("valid acme_profile in config");
+        assert_eq!(kv_cfg.acme_profile.as_deref(), Some("tls_server-2027"));
+
+        let over_64 = "a".repeat(65);
+        for bad in [
+            "",
+            " mtc",
+            "mtc ",
+            "bad profile",
+            "bad\"quote",
+            "bad\nctrl",
+            "bad/slash",
+            over_64.as_str(),
+        ] {
+            assert!(
+                ProxyConfig::from_args([
+                    "--route",
+                    "/=127.0.0.1:9000",
+                    "--acme-profile",
+                    bad,
+                ])
+                .is_err(),
+                "expected --acme-profile {:?} to fail closed",
+                bad
+            );
+        }
     }
 }
