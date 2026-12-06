@@ -17,11 +17,15 @@ pub mod http;
 pub mod lb;
 #[forbid(unsafe_code)]
 pub mod oblivious_shaper;
+pub mod ebpf_bvpn;
 #[forbid(unsafe_code)]
 pub mod proxy;
 #[forbid(unsafe_code)]
 pub mod udp_lb;
 pub mod udp_sockbuf;
+#[forbid(unsafe_code)]
+#[deny(missing_docs)]
+pub mod umem_handoff;
 pub use acme::AcmeChallengeStore;
 pub use config::{
     CliAction, HostRedirect, PathRedirect, PrefixRule, ProxyConfig, Route, RouteMatch, StaticRoute,
@@ -46,4 +50,9 @@ pub use udp_lb::{
 };
 pub use udp_sockbuf::{
     read_udp_socket_buffers, tune_udp_socket_buffers, UDP_SOCKBUF_LADDER_BYTES,
+};
+pub use umem_handoff::{
+    FairShareBudget, HandoffStats, HandoffVerdict, UmemArena, UmemDesc, UmemHandoffPipeline,
+    UmemPacketHook, UmemSpscRing, DEFAULT_FAIR_SHARE_CPU_CAP_PCT, UMEM_FLAG_LOCAL_DNS,
+    UMEM_FLAG_PROXY_HANDOFF, UMEM_FLAG_TUNNEL, UMEM_FRAME_SIZE,
 };
