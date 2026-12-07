@@ -18,6 +18,11 @@ use crate::blindbind::{
     normalize_blindbind_context, parse_blindbind_headers, verify_binding, zeroize_bytes,
     HybridKeyPair, HybridPublicKey, Role, EXPORTER_LABEL, HYBRID_PROOF_LEN, HYBRID_PUBLIC_KEY_LEN,
 };
+use crate::bypass_hooks::{
+    default_bypass_hook, BlindVpnBypassHook, BypassAction, BypassDispatchSnapshot,
+    BypassDispatchTable, PacketMeta,
+};
+use crate::umem_handoff::AlignedUmemSpscRing;
 use crate::config::{strip_host_port, ProxyConfig, StaticRoute, STREAM_BUFFER_BYTES};
 use crate::error::ProxyError;
 use crate::http::{
@@ -243,6 +248,8 @@ struct ProxyState {
     udp_routes: Vec<(SocketAddr, Arc<UdpLbCounters>)>,
     udp_handles: Vec<UdpRelayHandle>,
     oblivious_shaper: Arc<ObliviousShaper>,
+    bypass_dispatch: BypassDispatchTable<BlindVpnBypassHook>,
+    bypass_umem_ring: Arc<AlignedUmemSpscRing>,
 }
 
 fn read_arc_lock<T>(lock: &RwLock<Arc<T>>) -> Arc<T> {
@@ -555,6 +562,11 @@ impl ProxyHandle {
         self.state.udp_routes.iter().map(|(a, _)| *a).collect()
     }
 
+    /// Returns a lock-free telemetry snapshot from the compile-time bypass hook table.
+    pub fn bypass_snapshot(&self) -> BypassDispatchSnapshot {
+        self.state.bypass_dispatch.snapshot()
+    }
+
     /// Returns true if PQC TLS key exchange groups are active on the loaded TLS store.
     pub fn pqc_groups_active(&self) -> bool {
         self.state
@@ -699,6 +711,10 @@ impl ProxyServer {
             cover_target,
         ));
 
+        let bypass_umem_ring = Arc::new(
+            AlignedUmemSpscRing::with_capacity(256)
+                .ok_or(ProxyError::Config("failed to allocate UMEM bypass SPSC ring"))?,
+        );
         let state = Arc::new(ProxyState {
             config: RwLock::new(Arc::new(config)),
             limiter: RwLock::new(limiter),
@@ -723,6 +739,8 @@ impl ProxyServer {
             udp_routes,
             udp_handles,
             oblivious_shaper,
+            bypass_dispatch: BypassDispatchTable::new(default_bypass_hook()),
+            bypass_umem_ring,
         });
 
         Ok(Self {
@@ -755,6 +773,11 @@ impl ProxyServer {
     /// Returns the bound listen addresses for all configured UDP front-door routes.
     pub fn udp_local_addrs(&self) -> Vec<SocketAddr> {
         self.state.udp_routes.iter().map(|(a, _)| *a).collect()
+    }
+
+    /// Returns a lock-free telemetry snapshot from the compile-time bypass hook table.
+    pub fn bypass_snapshot(&self) -> BypassDispatchSnapshot {
+        self.state.bypass_dispatch.snapshot()
     }
 
     /// Returns true if PQC TLS key exchange groups are active on the loaded TLS store.
@@ -1836,6 +1859,15 @@ fn handle_single_request(ctx: &mut RequestCtx<'_>) -> Result<RequestOutcome, (Pr
     let path_end = req.target.find('?').unwrap_or(req.target.len());
     let req_path = &req.target[..path_end];
     let is_websocket = req.is_websocket_upgrade();
+    let bypass_meta = PacketMeta::http(ctx.state.local_addr.port(), req_path, is_websocket);
+    if matches!(
+        ctx.state
+            .bypass_dispatch
+            .dispatch_to_ring(&bypass_meta, &ctx.state.bypass_umem_ring),
+        BypassAction::TakeOverUmem(_)
+    ) {
+        let _ = ctx.state.bypass_umem_ring.try_pop();
+    }
     let keep_alive_allowed = req.client_wants_keep_alive()
         && !is_websocket
         && ctx.req_idx + 1 < ctx.cfg.keepalive_max_requests;

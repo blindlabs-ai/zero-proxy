@@ -12,6 +12,15 @@
 /// Standard 4096-byte page-aligned `AF_XDP` UMEM frame size.
 pub const UMEM_FRAME_SIZE: usize = 4096;
 
+/// Handoff descriptor action tag: uninitialized / none.
+pub const UMEM_HANDOFF_ACTION_NONE: u16 = 0;
+/// Handoff descriptor action tag: claim frame directly into UMEM (`TakeOverUmem`).
+pub const UMEM_HANDOFF_ACTION_TAKEOVER: u16 = 1;
+/// Handoff descriptor action tag: pass frame to `zero-proxy` (`PassToProxy`).
+pub const UMEM_HANDOFF_ACTION_PROXY: u16 = 2;
+/// Handoff descriptor action tag: pass frame untouched to kernel stack (`PassToKernel`).
+pub const UMEM_HANDOFF_ACTION_KERNEL: u16 = 3;
+
 /// Default conservative fair-share CPU ceiling (`10%`, leaving `5%` headroom
 /// under `15%` hypervisor fair-share limits such as BuyVM `SLICE 512`).
 pub const DEFAULT_FAIR_SHARE_CPU_CAP_PCT: u8 = 10;
@@ -22,6 +31,8 @@ pub const UMEM_FLAG_TUNNEL: u32 = 1 << 0;
 pub const UMEM_FLAG_PROXY_HANDOFF: u32 = 1 << 1;
 /// Bitflag indicating the frame targets local edge DNS processing.
 pub const UMEM_FLAG_LOCAL_DNS: u32 = 1 << 2;
+/// Bitflag indicating the frame carries a 10-byte `virtio_net_hdr` prefix.
+pub const UMEM_FLAG_VNET_HDR: u32 = 1 << 3;
 
 /// 16-byte `#[repr(C)]` zero-copy descriptor passed across the `BLIND_UMEM0`
 /// SPSC handoff ring between NIC RX/TX, tunnel engines, and `zero-proxy`.
@@ -39,6 +50,325 @@ pub struct UmemDesc {
     /// Precomputed 32-bit flow hash for RSS / `fq_codel` steering.
     pub flow_hash: u32,
 }
+
+/// 64-byte cache-line-aligned `#[repr(C, align(64))]` UMEM handoff descriptor
+/// shared across `zero-proxy` and `blindvpn` (`BLIND_UMEM0` SPSC ABI).
+///
+/// The leading 16 bytes match [`UmemDesc`] field-for-field, followed by
+/// monotonic timestamp, `BVPN0001` session id, L4 protocol/port metadata,
+/// compile-time route slot, and action tag padded to one 64-byte cache line.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmemHandoffDesc {
+    /// Index of the frame slot inside the UMEM arena.
+    pub frame_id: u32,
+    /// Byte offset of the L2/L3/L4 payload inside the frame slot.
+    pub offset: u16,
+    /// Payload length in bytes (`offset + len <= frame_size`).
+    pub len: u16,
+    /// Control bitflags (`UMEM_FLAG_*`).
+    pub flags: u32,
+    /// Precomputed 32-bit flow hash for RSS / `fq_codel` steering.
+    pub flow_hash: u32,
+    /// Monotonic RX/TX timestamp in nanoseconds.
+    pub ts_ns: u64,
+    /// Associated `BVPN0001` session identifier (`0` if unassociated).
+    pub session_id: u64,
+    /// Packed L4 protocol and destination port (`((proto as u32) << 16) | dst_port`).
+    pub proto_port: u32,
+    /// Compile-time bypass route slot index.
+    pub route_slot: u16,
+    /// Handoff action tag (`UMEM_HANDOFF_ACTION_*`).
+    pub action_tag: u16,
+    /// Zeroed cache-line padding to 64 bytes.
+    pub _reserved: [u8; 24],
+}
+
+impl Default for UmemHandoffDesc {
+    fn default() -> Self {
+        Self {
+            frame_id: 0,
+            offset: 0,
+            len: 0,
+            flags: 0,
+            flow_hash: 0,
+            ts_ns: 0,
+            session_id: 0,
+            proto_port: 0,
+            route_slot: 0,
+            action_tag: 0,
+            _reserved: [0u8; 24],
+        }
+    }
+}
+
+impl From<UmemDesc> for UmemHandoffDesc {
+    #[inline]
+    fn from(desc: UmemDesc) -> Self {
+        Self {
+            frame_id: desc.frame_id,
+            offset: desc.offset,
+            len: desc.len,
+            flags: desc.flags,
+            flow_hash: desc.flow_hash,
+            ..Self::default()
+        }
+    }
+}
+
+impl UmemHandoffDesc {
+    /// Converts the leading 16-byte header of this handoff descriptor into [`UmemDesc`].
+    #[inline]
+    pub const fn to_umem_desc(self) -> UmemDesc {
+        UmemDesc {
+            frame_id: self.frame_id,
+            offset: self.offset,
+            len: self.len,
+            flags: self.flags,
+            flow_hash: self.flow_hash,
+        }
+    }
+
+    /// Validates that `offset + len <= frame_size`.
+    #[inline]
+    pub const fn fits_frame(self, frame_size: usize) -> bool {
+        (self.offset as usize).saturating_add(self.len as usize) <= frame_size
+    }
+
+    #[inline]
+    fn to_words(self) -> [u64; 8] {
+        let w0 = u64::from(self.frame_id)
+            | (u64::from(self.offset) << 32)
+            | (u64::from(self.len) << 48);
+        let w1 = u64::from(self.flags) | (u64::from(self.flow_hash) << 32);
+        let w4 = u64::from(self.proto_port)
+            | (u64::from(self.route_slot) << 32)
+            | (u64::from(self.action_tag) << 48);
+        let r0 = u64::from_le_bytes([
+            self._reserved[0],
+            self._reserved[1],
+            self._reserved[2],
+            self._reserved[3],
+            self._reserved[4],
+            self._reserved[5],
+            self._reserved[6],
+            self._reserved[7],
+        ]);
+        let r1 = u64::from_le_bytes([
+            self._reserved[8],
+            self._reserved[9],
+            self._reserved[10],
+            self._reserved[11],
+            self._reserved[12],
+            self._reserved[13],
+            self._reserved[14],
+            self._reserved[15],
+        ]);
+        let r2 = u64::from_le_bytes([
+            self._reserved[16],
+            self._reserved[17],
+            self._reserved[18],
+            self._reserved[19],
+            self._reserved[20],
+            self._reserved[21],
+            self._reserved[22],
+            self._reserved[23],
+        ]);
+        [w0, w1, self.ts_ns, self.session_id, w4, r0, r1, r2]
+    }
+
+    #[inline]
+    fn from_words(w: [u64; 8]) -> Self {
+        let r0 = w[5].to_le_bytes();
+        let r1 = w[6].to_le_bytes();
+        let r2 = w[7].to_le_bytes();
+        let mut reserved = [0u8; 24];
+        reserved[..8].copy_from_slice(&r0);
+        reserved[8..16].copy_from_slice(&r1);
+        reserved[16..24].copy_from_slice(&r2);
+        Self {
+            frame_id: w[0] as u32,
+            offset: (w[0] >> 32) as u16,
+            len: (w[0] >> 48) as u16,
+            flags: w[1] as u32,
+            flow_hash: (w[1] >> 32) as u32,
+            ts_ns: w[2],
+            session_id: w[3],
+            proto_port: w[4] as u32,
+            route_slot: (w[4] >> 32) as u16,
+            action_tag: (w[4] >> 48) as u16,
+            _reserved: reserved,
+        }
+    }
+}
+
+/// Cache-line-isolated (`align(64)`) SPSC ring index header preventing false
+/// sharing between consumer `head` and producer `tail` across CPU cores.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct UmemRingHeader {
+    /// Consumer read cursor (updated with `Ordering::Release`).
+    pub head: core::sync::atomic::AtomicU32,
+    _pad0: [u8; 60],
+    /// Producer write cursor (updated with `Ordering::Release`).
+    pub tail: core::sync::atomic::AtomicU32,
+    _pad1: [u8; 60],
+}
+
+impl UmemRingHeader {
+    /// Constructs a zero-initialized cache-line-isolated SPSC ring header.
+    pub const fn new() -> Self {
+        Self {
+            head: core::sync::atomic::AtomicU32::new(0),
+            _pad0: [0u8; 60],
+            tail: core::sync::atomic::AtomicU32::new(0),
+            _pad1: [0u8; 60],
+        }
+    }
+
+    /// Current approximate occupancy (`tail.wrapping_sub(head)`).
+    #[inline]
+    pub fn len(&self) -> u32 {
+        let tail = self.tail.load(core::sync::atomic::Ordering::Acquire);
+        let head = self.head.load(core::sync::atomic::Ordering::Acquire);
+        tail.wrapping_sub(head)
+    }
+
+    /// Returns `true` when `head == tail`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for UmemRingHeader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[repr(C, align(64))]
+struct AtomicUmemSlot([core::sync::atomic::AtomicU64; 8]);
+
+impl AtomicUmemSlot {
+    fn zeroed() -> Self {
+        Self(core::array::from_fn(|_| {
+            core::sync::atomic::AtomicU64::new(0)
+        }))
+    }
+
+    #[inline]
+    fn store(&self, words: [u64; 8]) {
+        let mut idx = 0usize;
+        while idx < 8 {
+            self.0[idx].store(words[idx], core::sync::atomic::Ordering::Relaxed);
+            idx += 1;
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> [u64; 8] {
+        [
+            self.0[0].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[1].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[2].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[3].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[4].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[5].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[6].load(core::sync::atomic::Ordering::Relaxed),
+            self.0[7].load(core::sync::atomic::Ordering::Relaxed),
+        ]
+    }
+}
+
+/// Lock-free, cache-line-aligned (`align(64)`) SPSC handoff ring carrying
+/// 64-byte [`UmemHandoffDesc`] descriptors with `Acquire`/`Release` ordering
+/// and zero heap allocations on the packet hot path.
+pub struct AlignedUmemSpscRing {
+    header: UmemRingHeader,
+    slots: Vec<AtomicUmemSlot>,
+    mask: usize,
+    capacity: u32,
+}
+
+impl AlignedUmemSpscRing {
+    /// Creates an aligned lock-free SPSC ring with `capacity` slots (`power of two >= 2`).
+    pub fn with_capacity(capacity: usize) -> Option<Self> {
+        if capacity < 2 || !capacity.is_power_of_two() {
+            return None;
+        }
+        let cap_u32 = u32::try_from(capacity).ok()?;
+        let mut slots = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            slots.push(AtomicUmemSlot::zeroed());
+        }
+        Some(Self {
+            header: UmemRingHeader::new(),
+            slots,
+            mask: capacity - 1,
+            capacity: cap_u32,
+        })
+    }
+
+    /// Ring slot capacity.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Number of descriptors currently queued.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.header.len() as usize
+    }
+
+    /// Returns `true` when the ring holds zero descriptors.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.header.is_empty()
+    }
+
+    /// Enqueues a 64-byte [`UmemHandoffDesc`] using SPSC `Acquire`/`Release` ordering.
+    /// Returns `false` if the ring is full (zero heap allocation).
+    #[inline]
+    pub fn try_push(&self, desc: UmemHandoffDesc) -> bool {
+        let tail = self.header.tail.load(core::sync::atomic::Ordering::Relaxed);
+        let head = self.header.head.load(core::sync::atomic::Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.capacity {
+            return false;
+        }
+        let idx = (tail as usize) & self.mask;
+        self.slots[idx].store(desc.to_words());
+        self.header
+            .tail
+            .store(tail.wrapping_add(1), core::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Dequeues the oldest [`UmemHandoffDesc`] using SPSC `Acquire`/`Release` ordering.
+    #[inline]
+    pub fn try_pop(&self) -> Option<UmemHandoffDesc> {
+        let head = self.header.head.load(core::sync::atomic::Ordering::Relaxed);
+        let tail = self.header.tail.load(core::sync::atomic::Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let idx = (head as usize) & self.mask;
+        let desc = UmemHandoffDesc::from_words(self.slots[idx].load());
+        self.header
+            .head
+            .store(head.wrapping_add(1), core::sync::atomic::Ordering::Release);
+        Some(desc)
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<UmemDesc>() == 16);
+const _: () = assert!(core::mem::size_of::<UmemHandoffDesc>() == 64);
+const _: () = assert!(core::mem::align_of::<UmemHandoffDesc>() == 64);
+const _: () = assert!(core::mem::size_of::<UmemRingHeader>() == 128);
+const _: () = assert!(core::mem::align_of::<UmemRingHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<AtomicUmemSlot>() == 64);
+const _: () = assert!(core::mem::align_of::<AtomicUmemSlot>() == 64);
 
 /// Steering decision returned by a pluggable [`UmemPacketHook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,5 +742,53 @@ mod tests {
         assert!(ok_capped > 0 && ok_capped < 400);
         assert_ne!(ok_capped, ok_unbounded);
         assert!(capped.try_admit(100_000, 1400));
+    }
+
+    #[test]
+    fn aligned_umem_handoff_desc_and_spsc_ring_laws() {
+        use super::{
+            AlignedUmemSpscRing, UmemHandoffDesc, UmemRingHeader, UMEM_FRAME_SIZE,
+            UMEM_HANDOFF_ACTION_TAKEOVER, UMEM_FLAG_TUNNEL,
+        };
+        assert_eq!(core::mem::size_of::<UmemHandoffDesc>(), 64);
+        assert_eq!(core::mem::align_of::<UmemHandoffDesc>(), 64);
+        assert_eq!(core::mem::size_of::<UmemRingHeader>(), 128);
+        assert_eq!(core::mem::align_of::<UmemRingHeader>(), 64);
+
+        let ring = AlignedUmemSpscRing::with_capacity(4).expect("power-of-two capacity");
+        assert!(AlignedUmemSpscRing::with_capacity(3).is_none());
+        assert!(ring.is_empty());
+
+        let d0 = UmemHandoffDesc {
+            frame_id: 7,
+            offset: 42,
+            len: 128,
+            flags: UMEM_FLAG_TUNNEL,
+            flow_hash: 0xDEAD_BEEF,
+            ts_ns: 9_876_543,
+            session_id: 0x0123_4567_89AB_CDEF,
+            proto_port: (17u32 << 16) | 443,
+            route_slot: 1,
+            action_tag: UMEM_HANDOFF_ACTION_TAKEOVER,
+            _reserved: [0u8; 24],
+        };
+        assert!(d0.fits_frame(UMEM_FRAME_SIZE));
+        assert!(ring.try_push(d0));
+        assert_eq!(ring.len(), 1);
+
+        let mut d1 = d0;
+        d1.frame_id = 8;
+        d1.session_id ^= 1;
+        assert!(ring.try_push(d1));
+        assert!(ring.try_push(d1));
+        assert!(ring.try_push(d1));
+        assert!(!ring.try_push(d1), "full ring must fail closed");
+
+        let p0 = ring.try_pop().expect("pop d0");
+        assert_eq!(p0, d0);
+        let p1 = ring.try_pop().expect("pop d1");
+        assert_eq!(p1, d1);
+        assert_ne!(p0.session_id, p1.session_id);
+        assert!(ring.try_push(d0), "freed slot accepts push on wraparound");
     }
 }

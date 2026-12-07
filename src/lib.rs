@@ -9,6 +9,9 @@ pub mod xdp;
 #[forbid(unsafe_code)]
 pub mod blindbind;
 #[forbid(unsafe_code)]
+#[deny(missing_docs)]
+pub mod bypass_hooks;
+#[forbid(unsafe_code)]
 pub mod config;
 #[forbid(unsafe_code)]
 pub mod error;

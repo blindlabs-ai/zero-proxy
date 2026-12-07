@@ -296,17 +296,23 @@ fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
         client.send_to(&junk, listen).expect("send junk");
     }
 
+    let expected_userspace_junk = if handle.snapshot().bpf_filter_attached == 1 {
+        // Cases i % 5 == 0 and 1 lack BVPN0001 magic and drop in-kernel via SO_ATTACH_FILTER.
+        30
+    } else {
+        50
+    };
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline {
-        if handle.snapshot().dropped_invalid_magic == 50 {
+        if handle.snapshot().dropped_invalid_magic == expected_userspace_junk {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
 
     let junk_snap = handle.snapshot();
-    assert_eq!(junk_snap.packets_in, 50);
-    assert_eq!(junk_snap.dropped_invalid_magic, 50);
+    assert_eq!(junk_snap.packets_in, expected_userspace_junk);
+    assert_eq!(junk_snap.dropped_invalid_magic, expected_userspace_junk);
     assert_eq!(junk_snap.sessions_active, 0);
     assert_eq!(junk_snap.packets_out, 0);
     assert_eq!(backend.rx(), 0);
@@ -678,21 +684,37 @@ fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
     let backend_rx_before_junk = backend.rx();
     assert!(backend_rx_before_junk >= BURST_PKTS + 1);
 
-    // Counterfactual: invalid-magic junk packets must be dropped before NAT/backend touch.
-    let junk = [0xDEu8; 64];
-    for _ in 0..50 {
-        let _ = client.send(&junk);
+    // Counterfactual: invalid-magic junk (dropped in kernel when cBPF attached) and
+    // malformed BVPN0001-prefixed datagrams (dropped in userspace) never reach backend.
+    let raw_junk = [0xDEu8; 64];
+    let mut short_bvpn = [0u8; 43];
+    short_bvpn[..8].copy_from_slice(&BVPN_MAGIC);
+    short_bvpn[8] = MSG_DATA;
+    for _ in 0..25 {
+        let _ = client.send(&raw_junk);
+        let _ = client.send(&short_bvpn);
     }
+    let expected_userspace_drops = if valid_snap.bpf_filter_attached == 1 {
+        25
+    } else {
+        50
+    };
     let junk_deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < junk_deadline {
-        if handle.snapshot().dropped_invalid_magic >= 50 {
+        if handle.snapshot().dropped_invalid_magic >= expected_userspace_drops {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
 
     let junk_snap = handle.snapshot();
-    assert!(junk_snap.dropped_invalid_magic >= 50);
+    assert!(junk_snap.dropped_invalid_magic >= expected_userspace_drops);
+    if valid_snap.bpf_filter_attached == 1 {
+        assert!(
+            junk_snap.dropped_invalid_magic < 50,
+            "kernel cBPF filter must drop raw non-BVPN0001 junk before userspace counter"
+        );
+    }
     assert_ne!(
         valid_snap.dropped_invalid_magic,
         junk_snap.dropped_invalid_magic
@@ -818,4 +840,186 @@ fn socket_tuner_invoked_for_listener_and_upstream_session_counterfactual() {
 
     tuned_handle.stop();
     tuned_join.join().expect("join tuned").expect("exit tuned");
+}
+
+#[test]
+fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast() {
+    let backend = MockUdpBackend::start(0xB11D_4500_0000_0001);
+
+    // 1. require_bvpn_magic = true attaches kernel SO_ATTACH_FILTER on Linux.
+    let cfg_on = UdpLbConfig::new(
+        "127.0.0.1:0".parse().expect("addr"),
+        vec![UpstreamTarget::new(backend.addr, 1)],
+    );
+    assert!(cfg_on.require_bvpn_magic);
+    assert!(!cfg_on.kernel_bypass);
+    let relay_on = UdpRelay::bind(cfg_on).expect("bind relay on");
+    let addr_on = relay_on.local_addr();
+    let (handle_on, join_on) = relay_on.spawn().expect("spawn relay on");
+
+    let snap_init = handle_on.snapshot();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        snap_init.bpf_filter_attached, 1,
+        "Linux must attach SO_ATTACH_FILTER cBPF magic gate unprivileged"
+    );
+    assert_eq!(snap_init.kernel_bypass_active, 0);
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    for _ in 0..40 {
+        let _ = client.send_to(b"NOT_BVPN_NOISE_PACKET_1234567890", addr_on);
+        let _ = client.send_to(b"SHORT", addr_on);
+    }
+    thread::sleep(Duration::from_millis(40));
+
+    let valid_init = make_handshake_init(0x51);
+    client.send_to(&valid_init, addr_on).expect("send valid");
+    let mut resp = [0u8; 256];
+    let n = client.recv(&mut resp).expect("recv valid resp");
+    assert_eq!(n, 76);
+
+    let snap_on = handle_on.snapshot();
+    assert_eq!(snap_on.sessions_active, 1);
+    assert_eq!(backend.rx(), 1);
+    if snap_on.bpf_filter_attached == 1 {
+        assert_eq!(
+            snap_on.packets_in, 1,
+            "non-BVPN0001 packets must be dropped in kernel before userspace recv_from"
+        );
+        assert_eq!(snap_on.dropped_invalid_magic, 0);
+    }
+
+    let stop_start = Instant::now();
+    handle_on.stop();
+    join_on.join().expect("join on").expect("exit on");
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_millis(35),
+        "10B BVPN0001 wake frame must unblock recv_from immediately without 50ms timeout, took {:?}",
+        stop_elapsed
+    );
+
+    // 2. Counterfactual: require_bvpn_magic = false leaves bpf_filter_attached == 0 and passes non-BVPN.
+    let mut cfg_off = UdpLbConfig::new(
+        "127.0.0.1:0".parse().expect("addr"),
+        vec![UpstreamTarget::new(backend.addr, 1)],
+    );
+    cfg_off.require_bvpn_magic = false;
+    let relay_off = UdpRelay::bind(cfg_off).expect("bind relay off");
+    let addr_off = relay_off.local_addr();
+    let (handle_off, join_off) = relay_off.spawn().expect("spawn relay off");
+
+    assert_eq!(handle_off.snapshot().bpf_filter_attached, 0);
+    assert_ne!(
+        snap_on.bpf_filter_attached,
+        handle_off.snapshot().bpf_filter_attached
+    );
+
+    let raw_payload = b"PLAIN_NON_BVPN_DATAGRAM_PASS_THROUGH";
+    client
+        .send_to(raw_payload, addr_off)
+        .expect("send non-bvpn");
+    let n_off = client.recv(&mut resp).expect("recv non-bvpn echo");
+    assert_eq!(&resp[..n_off], raw_payload);
+    assert_eq!(handle_off.snapshot().packets_in, 1);
+    assert_eq!(backend.rx(), 2);
+
+    handle_off.stop();
+    join_off.join().expect("join off").expect("exit off");
+}
+
+#[test]
+fn bp_udp_reply_progressive_backoff_and_instant_uplink_wakeup() {
+    let backend = MockUdpBackend::start(0xB11D_5500_0000_0001);
+    let cfg = UdpLbConfig::new(
+        "127.0.0.1:0".parse().expect("addr"),
+        vec![UpstreamTarget::new(backend.addr, 1)],
+    );
+    let relay = UdpRelay::bind(cfg).expect("bind");
+    let listen = relay.local_addr();
+    let (handle, join) = relay.spawn().expect("spawn");
+
+    let client = UdpSocket::bind("127.0.0.1:0").expect("client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    client.connect(listen).expect("connect");
+
+    client.send(&make_handshake_init(0x61)).expect("send init");
+    let mut rx = [0u8; 2048];
+    assert_eq!(client.recv(&mut rx).expect("recv resp"), 76);
+
+    // Let backoff settle into the 10 ms steady-state tier (~100 Hz vs 2,000 Hz legacy).
+    thread::sleep(Duration::from_millis(200));
+    let w0 = handle.snapshot().reply_idle_wakeups;
+    thread::sleep(Duration::from_millis(500));
+    let w1 = handle.snapshot().reply_idle_wakeups;
+    let steady_wakeups = w1.saturating_sub(w0);
+    assert!(
+        steady_wakeups <= 90,
+        "expected <= 90 idle wakeups over 500ms at 10ms backoff (legacy 500us was ~1000), got {}",
+        steady_wakeups
+    );
+    assert!(
+        steady_wakeups >= 20,
+        "expected >= 20 idle wakeups over 500ms so unsolicited downlink caps <= 10ms, got {}",
+        steady_wakeups
+    );
+
+    // While bp-udp-reply is parked in 10ms idle sleep, uplink TX must wake it immediately via notify_reply.
+    let pkt = make_data_packet(0xB11D_5500_0000_0001, 1, b"instant-wake-probe");
+    let mut fast_rtts = 0u32;
+    for seq in 1..=5u64 {
+        let probe = make_data_packet(0xB11D_5500_0000_0001, seq, b"instant-wake-probe");
+        thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        client.send(&probe).expect("send probe");
+        let n = client.recv(&mut rx).expect("recv probe");
+        let rtt = t0.elapsed();
+        assert_eq!(n, pkt.len());
+        if rtt < Duration::from_millis(5) {
+            fast_rtts += 1;
+        }
+    }
+    assert!(
+        fast_rtts >= 4,
+        "expected >= 4/5 instant notify_reply wakeups < 5ms RTT, got {}/5",
+        fast_rtts
+    );
+
+    handle.stop();
+    join.join().expect("join").expect("exit");
+}
+
+#[test]
+fn kernel_bypass_mode_skips_port_bind_and_stops_cleanly() {
+    let backend = MockUdpBackend::start(0xB11D_6500_0000_0001);
+    let occupied = UdpSocket::bind("127.0.0.1:0").expect("bind occupied socket");
+    let occupied_addr = occupied.local_addr().expect("occupied addr");
+
+    let mut cfg = UdpLbConfig::new(occupied_addr, vec![UpstreamTarget::new(backend.addr, 1)]);
+    cfg.kernel_bypass = true;
+
+    let relay = UdpRelay::bind(cfg).expect("kernel_bypass must coexist without AddrInUse");
+    assert_eq!(relay.local_addr(), occupied_addr);
+    let (handle, join) = relay.spawn().expect("spawn kernel_bypass");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.kernel_bypass_active, 1);
+    assert_eq!(snap.bpf_filter_attached, 0);
+    let prom = handle.render_udp_metrics();
+    assert!(prom.contains("zero_proxy_udp_kernel_bypass_active 1"));
+
+    thread::sleep(Duration::from_millis(20));
+    let stop_start = Instant::now();
+    handle.stop();
+    join.join().expect("join bypass").expect("exit bypass");
+    assert!(
+        stop_start.elapsed() < Duration::from_millis(25),
+        "kernel_bypass stop must exit immediately via Condvar"
+    );
+    drop(occupied);
 }

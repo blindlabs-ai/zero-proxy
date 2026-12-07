@@ -64,8 +64,22 @@ const BVPN_RESP_SESSION_ID_OFFSET: usize = 42;
 const DEFAULT_EWMA_COLD_US: u64 = 100;
 const REPLY_DRAIN_BUDGET: usize = 256;
 const LISTEN_READ_TIMEOUT_MS: u64 = 50;
-const REPLY_IDLE_WITH_SESSIONS_US: u64 = 500;
+const REPLY_IDLE_FAST_US: u64 = 50;
+const REPLY_IDLE_MED_US: u64 = 500;
+const REPLY_IDLE_SLOW_MS: u64 = 2;
+const REPLY_IDLE_MAX_MS: u64 = 10;
 const REPLY_IDLE_EMPTY_MS: u64 = 100;
+const BVPN_WAKE_FRAME: [u8; 10] = [b'B', b'V', b'P', b'N', b'0', b'0', b'0', b'1', 0x00, 0x00];
+
+fn env_direct_kernel_udp_enabled() -> bool {
+    matches!(
+        std::env::var("BVPN_DIRECT_KERNEL_UDP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
 
 /// Returns true if `err` is a transient UDP socket condition that must not drop sessions
 /// or poison backend health (`WouldBlock`, `TimedOut`, `Interrupted`, `EAGAIN`, `ENOBUFS`).
@@ -153,6 +167,7 @@ pub struct UdpLbConfig {
     pub pps_burst: u64,
     pub rate_limit_shards: usize,
     pub require_bvpn_magic: bool,
+    pub kernel_bypass: bool,
     pub socket_tuner: Option<fn(&UdpSocket)>,
 }
 
@@ -172,6 +187,7 @@ impl PartialEq for UdpLbConfig {
             && self.pps_burst == other.pps_burst
             && self.rate_limit_shards == other.rate_limit_shards
             && self.require_bvpn_magic == other.require_bvpn_magic
+            && self.kernel_bypass == other.kernel_bypass
             && tuner_eq
     }
 }
@@ -191,6 +207,7 @@ impl UdpLbConfig {
             pps_burst: DEFAULT_UDP_PPS_BURST,
             rate_limit_shards: DEFAULT_UDP_RATE_SHARDS,
             require_bvpn_magic: true,
+            kernel_bypass: false,
             socket_tuner: None,
         }
     }
@@ -231,6 +248,9 @@ pub struct UdpLbCounters {
     pub dropped_table_full: AtomicU64,
     pub transient_send_drops: AtomicU64,
     pub backend_errors: AtomicU64,
+    pub bpf_filter_attached: AtomicU64,
+    pub kernel_bypass_active: AtomicU64,
+    pub reply_idle_wakeups: AtomicU64,
 }
 
 impl UdpLbCounters {
@@ -247,6 +267,9 @@ impl UdpLbCounters {
             dropped_table_full: self.dropped_table_full.load(Ordering::Relaxed),
             transient_send_drops: self.transient_send_drops.load(Ordering::Relaxed),
             backend_errors: self.backend_errors.load(Ordering::Relaxed),
+            bpf_filter_attached: self.bpf_filter_attached.load(Ordering::Acquire),
+            kernel_bypass_active: self.kernel_bypass_active.load(Ordering::Acquire),
+            reply_idle_wakeups: self.reply_idle_wakeups.load(Ordering::Relaxed),
         }
     }
 
@@ -269,6 +292,9 @@ pub struct UdpLbSnapshot {
     pub dropped_table_full: u64,
     pub transient_send_drops: u64,
     pub backend_errors: u64,
+    pub bpf_filter_attached: u64,
+    pub kernel_bypass_active: u64,
+    pub reply_idle_wakeups: u64,
 }
 
 impl UdpLbSnapshot {
@@ -313,6 +339,15 @@ pub fn render_udp_metrics_routes(routes: &[(SocketAddr, Arc<UdpLbCounters>)]) ->
             .transient_send_drops
             .saturating_add(snap.transient_send_drops);
         total.backend_errors = total.backend_errors.saturating_add(snap.backend_errors);
+        total.bpf_filter_attached = total
+            .bpf_filter_attached
+            .saturating_add(snap.bpf_filter_attached);
+        total.kernel_bypass_active = total
+            .kernel_bypass_active
+            .saturating_add(snap.kernel_bypass_active);
+        total.reply_idle_wakeups = total
+            .reply_idle_wakeups
+            .saturating_add(snap.reply_idle_wakeups);
         append_prometheus_block(&mut per_route, Some(*addr), &snap);
     }
 
@@ -338,7 +373,10 @@ fn append_prometheus_block(out: &mut String, route_label: Option<SocketAddr>, s:
              zero_proxy_udp_invalid_magic_drops{{listen=\"{}\"}} {}\n\
              zero_proxy_udp_table_full_drops{{listen=\"{}\"}} {}\n\
              zero_proxy_udp_transient_send_drops{{listen=\"{}\"}} {}\n\
-             zero_proxy_udp_backend_errors{{listen=\"{}\"}} {}",
+             zero_proxy_udp_backend_errors{{listen=\"{}\"}} {}\n\
+             zero_proxy_udp_bpf_filter_attached{{listen=\"{}\"}} {}\n\
+             zero_proxy_udp_kernel_bypass_active{{listen=\"{}\"}} {}\n\
+             zero_proxy_udp_reply_idle_wakeups{{listen=\"{}\"}} {}",
             addr,
             s.packets_in,
             addr,
@@ -360,7 +398,13 @@ fn append_prometheus_block(out: &mut String, route_label: Option<SocketAddr>, s:
             addr,
             s.transient_send_drops,
             addr,
-            s.backend_errors
+            s.backend_errors,
+            addr,
+            s.bpf_filter_attached,
+            addr,
+            s.kernel_bypass_active,
+            addr,
+            s.reply_idle_wakeups
         );
         return;
     }
@@ -388,7 +432,13 @@ fn append_prometheus_block(out: &mut String, route_label: Option<SocketAddr>, s:
          # TYPE zero_proxy_udp_transient_send_drops counter\n\
          zero_proxy_udp_transient_send_drops {}\n\
          # TYPE zero_proxy_udp_backend_errors counter\n\
-         zero_proxy_udp_backend_errors {}",
+         zero_proxy_udp_backend_errors {}\n\
+         # TYPE zero_proxy_udp_bpf_filter_attached gauge\n\
+         zero_proxy_udp_bpf_filter_attached {}\n\
+         # TYPE zero_proxy_udp_kernel_bypass_active gauge\n\
+         zero_proxy_udp_kernel_bypass_active {}\n\
+         # TYPE zero_proxy_udp_reply_idle_wakeups counter\n\
+         zero_proxy_udp_reply_idle_wakeups {}",
         s.packets_in,
         s.packets_out,
         s.bytes_in,
@@ -399,7 +449,10 @@ fn append_prometheus_block(out: &mut String, route_label: Option<SocketAddr>, s:
         s.dropped_invalid_magic,
         s.dropped_table_full,
         s.transient_send_drops,
-        s.backend_errors
+        s.backend_errors,
+        s.bpf_filter_attached,
+        s.kernel_bypass_active,
+        s.reply_idle_wakeups
     );
 }
 
@@ -877,6 +930,8 @@ pub struct UdpRelayHandle {
     local_addr: SocketAddr,
     counters: Arc<UdpLbCounters>,
     shutdown: Arc<AtomicBool>,
+    table: Arc<NatTable>,
+    kernel_bypass: bool,
 }
 
 impl fmt::Debug for UdpRelayHandle {
@@ -909,10 +964,13 @@ impl UdpRelayHandle {
         render_udp_metrics(&self.counters)
     }
 
-    /// Signals the UDP relay loops to stop cleanly and wakes the ingress socket.
+    /// Signals the UDP relay loops to stop cleanly and wakes the ingress socket or bypass waiter.
     pub fn stop(&self) {
-        if !self.shutdown.swap(true, Ordering::AcqRel) {
-            wake_udp_listener(self.local_addr);
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            self.table.notify_reply();
+            if !self.kernel_bypass {
+                wake_udp_listener(self.local_addr);
+            }
         }
     }
 }
@@ -933,19 +991,21 @@ fn wake_udp_listener(local_addr: SocketAddr) {
         "0.0.0.0:0"
     };
     if let Ok(sock) = UdpSocket::bind(bind_addr) {
-        let _ = sock.send_to(&[], target);
+        // Send a 10-byte BVPN0001 wake datagram so SO_ATTACH_FILTER passes it to unblock recv_from.
+        let _ = sock.send_to(&BVPN_WAKE_FRAME, target);
     }
 }
 
 /// Zero-dependency, `#![forbid(unsafe_code)]` bidirectional NAT-table UDP front-door relay.
 pub struct UdpRelay {
-    listen_socket: UdpSocket,
+    listen_socket: Option<UdpSocket>,
     local_addr: SocketAddr,
     table: Arc<NatTable>,
     limiter: RateLimiter,
     counters: Arc<UdpLbCounters>,
     shutdown: Arc<AtomicBool>,
     require_bvpn_magic: bool,
+    kernel_bypass: bool,
     sweep_interval_ms: u64,
     epoch: Instant,
 }
@@ -972,12 +1032,30 @@ impl UdpRelay {
             config.pps_limit,
             config.pps_burst,
         )?;
-        let listen_socket = UdpSocket::bind(config.listen_addr)?;
-        if let Some(tuner) = config.socket_tuner {
-            tuner(&listen_socket);
-        }
-        let local_addr = listen_socket.local_addr()?;
-        listen_socket.set_read_timeout(Some(Duration::from_millis(LISTEN_READ_TIMEOUT_MS)))?;
+        let kernel_bypass = config.kernel_bypass || env_direct_kernel_udp_enabled();
+        let (listen_socket, local_addr) = if kernel_bypass {
+            counters.kernel_bypass_active.store(1, Ordering::Release);
+            counters.bpf_filter_attached.store(0, Ordering::Release);
+            (None, config.listen_addr)
+        } else {
+            counters.kernel_bypass_active.store(0, Ordering::Release);
+            let sock = UdpSocket::bind(config.listen_addr)?;
+            if let Some(tuner) = config.socket_tuner {
+                tuner(&sock);
+            }
+            if config.require_bvpn_magic {
+                if crate::ebpf_bvpn::attach_bvpn_socket_filter(&sock).is_ok() {
+                    counters.bpf_filter_attached.store(1, Ordering::Release);
+                } else {
+                    counters.bpf_filter_attached.store(0, Ordering::Release);
+                }
+            } else {
+                counters.bpf_filter_attached.store(0, Ordering::Release);
+            }
+            let addr = sock.local_addr()?;
+            sock.set_read_timeout(Some(Duration::from_millis(LISTEN_READ_TIMEOUT_MS)))?;
+            (Some(sock), addr)
+        };
         let idle_ms = config
             .idle_timeout
             .as_millis()
@@ -994,6 +1072,7 @@ impl UdpRelay {
             counters,
             shutdown,
             require_bvpn_magic: config.require_bvpn_magic,
+            kernel_bypass,
             sweep_interval_ms,
             epoch: Instant::now(),
         })
@@ -1010,12 +1089,32 @@ impl UdpRelay {
             local_addr: self.local_addr,
             counters: Arc::clone(&self.counters),
             shutdown: Arc::clone(&self.shutdown),
+            table: Arc::clone(&self.table),
+            kernel_bypass: self.kernel_bypass,
         }
     }
 
     /// Runs the relay loops in the current thread until shutdown is signaled.
     pub fn run(self) -> Result<(), ProxyError> {
-        let reply_sock = self.listen_socket.try_clone()?;
+        let reply_sock = match self.listen_socket.as_ref() {
+            Some(sock) => sock.try_clone()?,
+            None => {
+                while !self.shutdown.load(Ordering::SeqCst) {
+                    self.table.reply_sleeping.store(true, Ordering::SeqCst);
+                    let guard = match self.table.reply_wake.0.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if self.shutdown.load(Ordering::SeqCst) {
+                        self.table.reply_sleeping.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    drop(self.table.reply_wake.1.wait(guard));
+                    self.table.reply_sleeping.store(false, Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+        };
         let reply_table = Arc::clone(&self.table);
         let reply_shutdown = Arc::clone(&self.shutdown);
         let reply_epoch = self.epoch;
@@ -1044,11 +1143,14 @@ impl UdpRelay {
     }
 
     fn run_ingress_loop(&self) {
+        let Some(listen_socket) = self.listen_socket.as_ref() else {
+            return;
+        };
         let mut buf = [0u8; UDP_PACKET_BUF_BYTES];
         let mut last_sweep_ms = 0u64;
 
         while !self.shutdown.load(Ordering::Acquire) {
-            let (n, client_addr) = match self.listen_socket.recv_from(&mut buf) {
+            let (n, client_addr) = match listen_socket.recv_from(&mut buf) {
                 Ok(pair) => pair,
                 Err(err) if is_transient_udp_err(&err) => {
                     let now_ms = u128_to_u64_nz(self.epoch.elapsed().as_millis());
@@ -1247,15 +1349,17 @@ fn run_reply_loop(
             thread::yield_now();
             continue;
         }
-        if !poll_items.is_empty() && idle_rounds < 12 {
-            thread::sleep(Duration::from_micros(50));
-            continue;
-        }
 
         let wait_dur = if poll_items.is_empty() {
             Duration::from_millis(REPLY_IDLE_EMPTY_MS)
+        } else if idle_rounds < 8 {
+            Duration::from_micros(REPLY_IDLE_FAST_US)
+        } else if idle_rounds < 16 {
+            Duration::from_micros(REPLY_IDLE_MED_US)
+        } else if idle_rounds < 32 {
+            Duration::from_millis(REPLY_IDLE_SLOW_MS)
         } else {
-            Duration::from_micros(REPLY_IDLE_WITH_SESSIONS_US)
+            Duration::from_millis(REPLY_IDLE_MAX_MS)
         };
         table.reply_sleeping.store(true, Ordering::SeqCst);
         let guard = match table.reply_wake.0.lock() {
@@ -1266,7 +1370,16 @@ fn run_reply_loop(
             && !shutdown.load(Ordering::Acquire)
             && table.table_version.load(Ordering::Acquire) == known_version
         {
-            let _ = table.reply_wake.1.wait_timeout(guard, wait_dur);
+            let timed_out = match table.reply_wake.1.wait_timeout(guard, wait_dur) {
+                Ok((_, res)) => res.timed_out(),
+                Err(p) => p.into_inner().1.timed_out(),
+            };
+            if timed_out {
+                table
+                    .counters
+                    .reply_idle_wakeups
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         table.reply_sleeping.store(false, Ordering::SeqCst);
         if table.wake_epoch.load(Ordering::SeqCst) != round_wake
