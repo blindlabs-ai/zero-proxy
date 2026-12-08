@@ -10,6 +10,10 @@ use crate::oblivious_shaper::{
     DEFAULT_OBLIVIOUS_QUEUE_CAP, DEFAULT_OBLIVIOUS_SHAPER_HZ, DEFAULT_OBLIVIOUS_SHAPER_PATH,
 };
 use crate::ratelimit::{parse_cidr, MAX_BURST_TOKENS};
+use crate::static_dir::{
+    canonicalize_mounts_strict, finalize_mounts, match_mount, parse_static_dir_spec,
+    StaticDirMount,
+};
 
 /// Hard ceiling for the reusable fixed header/stream buffer (`64 KiB`).
 pub const STREAM_BUFFER_BYTES: usize = 65_536;
@@ -119,13 +123,15 @@ pub struct StaticRoute {
 impl StaticRoute {
     /// Returns true if this static route applies to `host_header`.
     pub fn matches_host(&self, host_header: Option<&str>) -> bool {
-        match (&self.host, host_header) {
-            (None, _) => true,
-            (Some(expected), Some(actual)) => {
-                expected.eq_ignore_ascii_case(strip_host_port(actual))
-            }
-            (Some(_), None) => false,
-        }
+        host_matches_header(self.host.as_deref(), host_header)
+    }
+}
+
+pub(crate) fn host_matches_header(expected: Option<&str>, host_header: Option<&str>) -> bool {
+    match (expected, host_header) {
+        (None, _) => true,
+        (Some(exp), Some(actual)) => exp.eq_ignore_ascii_case(strip_host_port(actual)),
+        (Some(_), None) => false,
     }
 }
 
@@ -193,6 +199,7 @@ pub struct ProxyConfig {
     pub route_require_signed_slabs: Vec<PrefixRule<bool>>,
     pub host_rate_limits: Vec<HostRateLimit>,
     pub static_routes: Vec<StaticRoute>,
+    pub static_dirs: Vec<StaticDirMount>,
     pub redirects: Vec<HostRedirect>,
     pub path_redirects: Vec<PathRedirect>,
     pub cert_dir: Option<PathBuf>,
@@ -256,6 +263,7 @@ impl fmt::Debug for ProxyConfig {
             .field("udp_routes", &self.udp_routes)
             .field("host_rate_limits", &self.host_rate_limits)
             .field("static_routes", &self.static_routes)
+            .field("static_dirs", &self.static_dirs)
             .field("redirects", &self.redirects)
             .field("path_redirects", &self.path_redirects)
             .field("admin_listen", &self.admin_listen)
@@ -299,6 +307,7 @@ impl Default for ProxyConfig {
             route_require_signed_slabs: Vec::new(),
             host_rate_limits: Vec::new(),
             static_routes: Vec::new(),
+            static_dirs: Vec::new(),
             redirects: Vec::new(),
             path_redirects: Vec::new(),
             cert_dir: None,
@@ -429,6 +438,7 @@ impl ProxyConfig {
                 "--route-max-inflight" => cfg.add_route_max_inflight_spec(val)?,
                 "--route-require-signed-slab" => cfg.add_route_require_signed_slab_spec(val)?,
                 "--static" => cfg.add_static_spec(val)?,
+                "--static-dir" => cfg.add_static_dir_spec(val)?,
                 "--redirect" => cfg.add_redirect_spec(val)?,
                 "--path-redirect" => cfg.add_path_redirect_spec(val)?,
                 "--cert-dir" => cfg.cert_dir = Some(PathBuf::from(val)),
@@ -617,6 +627,10 @@ impl ProxyConfig {
             }
             if let Some(rest) = strip_directive_prefix(line, "host_rps") {
                 self.add_host_rps_spec(rest)?;
+                continue;
+            }
+            if let Some(rest) = strip_directive_prefix(line, "static_dir") {
+                self.add_static_dir_spec(rest)?;
                 continue;
             }
             if let Some(rest) = strip_directive_prefix(line, "static") {
@@ -1009,6 +1023,20 @@ impl ProxyConfig {
         Ok(())
     }
 
+    /// Parses and adds a directory-backed static mount `[host] <url_prefix>=<fs_dir>`.
+    pub fn add_static_dir_spec(&mut self, spec: &str) -> Result<(), ProxyError> {
+        let mount = parse_static_dir_spec(spec)?;
+        if self
+            .static_dirs
+            .iter()
+            .any(|m| m.host == mount.host && m.url_prefix == mount.url_prefix)
+        {
+            return Err(ProxyError::Config("duplicate static_dir prefix"));
+        }
+        self.static_dirs.push(mount);
+        Ok(())
+    }
+
     /// Parses and adds a per-host `301` redirect (`<host> -> <target_base>` or `<host>=<target_base>`).
     pub fn add_redirect_spec(&mut self, spec: &str) -> Result<(), ProxyError> {
         let (raw_host, raw_target) = if let Some(pair) = spec.split_once("->") {
@@ -1184,11 +1212,12 @@ impl ProxyConfig {
         if self.routes.is_empty()
             && self.udp_routes.is_empty()
             && self.static_routes.is_empty()
+            && self.static_dirs.is_empty()
             && self.redirects.is_empty()
             && self.path_redirects.is_empty()
         {
             return Err(ProxyError::Config(
-                "at least one route, udp_route, static file, or redirect must be configured",
+                "at least one route, udp_route, static file, static_dir, or redirect must be configured",
             ));
         }
         if self.tls_cert.is_some() != self.tls_key.is_some() {
@@ -1345,8 +1374,15 @@ impl ProxyConfig {
             &mut self.route_require_signed_slabs,
             "duplicate route_require_signed_slab prefix",
         )?;
+        finalize_mounts(&mut self.static_dirs)?;
         self.shaper_settings().validate()?;
         Ok(())
+    }
+
+    /// Strictly canonicalizes every configured `static_dir` mount root directory, failing closed
+    /// if any mount directory does not exist or is not a directory.
+    pub fn canonicalize_static_dirs(&mut self) -> Result<(), ProxyError> {
+        canonicalize_mounts_strict(&mut self.static_dirs)
     }
 
     /// Returns the validated L4 oblivious shaper configuration view.
@@ -1422,6 +1458,15 @@ impl ProxyConfig {
         self.static_routes
             .iter()
             .find(|s| s.host.is_none() && s.path == path)
+    }
+
+    /// Matches a request target (ignoring `?query`) against longest-prefix `static_dir` mounts.
+    pub fn match_static_dir_for_host(
+        &self,
+        host_header: Option<&str>,
+        target: &str,
+    ) -> Option<&StaticDirMount> {
+        match_mount(&self.static_dirs, host_header, target)
     }
 
     /// Matches a request target (path + optional `?query`) using longest-prefix routing
@@ -1605,6 +1650,7 @@ impl ProxyConfig {
            --route-max-inflight [host] <p>=<n>        Per-route max inflight concurrency bulkhead\n\
            --route-require-signed-slab [host] <p>     Require signed 65536 B PUT slab headers\n\
            --static [host] <path>=<file>              Static file route (optionally host-scoped)\n\
+           --static-dir [host] <prefix>=<dir>         Directory-backed static mount (optionally host-scoped)\n\
            --static-cors-prefix <prefix>              Static path prefix emitting Access-Control-Allow-Origin: *\n\
            --redirect <host>-><url>                   Per-host 301 redirect\n\
            --path-redirect [host] <from>-><to>        Per-path 308 redirect (e.g. /app->/app/)\n\
@@ -1674,27 +1720,56 @@ fn push_prefix_rule<T>(
     Ok(())
 }
 
-fn finalize_prefix_rules<T>(
-    rules: &mut [PrefixRule<T>],
+pub(crate) fn sort_and_dedup_host_prefixes<T>(
+    items: &mut [T],
+    prepare: fn(&mut T) -> Result<(), ProxyError>,
+    host_of: fn(&T) -> Option<&str>,
+    prefix_of: fn(&T) -> &str,
     dup_err: &'static str,
 ) -> Result<(), ProxyError> {
-    for rule in rules.iter_mut() {
-        rule.prefix = normalize_prefix(&rule.prefix)?;
+    for item in items.iter_mut() {
+        prepare(item)?;
     }
-    rules.sort_by(|a, b| {
-        b.prefix
+    items.sort_by(|a, b| {
+        prefix_of(b)
             .len()
-            .cmp(&a.prefix.len())
-            .then_with(|| b.host.is_some().cmp(&a.host.is_some()))
-            .then_with(|| a.host.cmp(&b.host))
-            .then_with(|| a.prefix.cmp(&b.prefix))
+            .cmp(&prefix_of(a).len())
+            .then_with(|| host_of(b).is_some().cmp(&host_of(a).is_some()))
+            .then_with(|| host_of(a).cmp(&host_of(b)))
+            .then_with(|| prefix_of(a).cmp(&prefix_of(b)))
     });
-    for pair in rules.windows(2) {
-        if pair[0].host == pair[1].host && pair[0].prefix == pair[1].prefix {
+    for pair in items.windows(2) {
+        if host_of(&pair[0]) == host_of(&pair[1]) && prefix_of(&pair[0]) == prefix_of(&pair[1]) {
             return Err(ProxyError::Config(dup_err));
         }
     }
     Ok(())
+}
+
+fn prepare_prefix_rule<T>(rule: &mut PrefixRule<T>) -> Result<(), ProxyError> {
+    rule.prefix = normalize_prefix(&rule.prefix)?;
+    Ok(())
+}
+
+fn prefix_rule_host<T>(rule: &PrefixRule<T>) -> Option<&str> {
+    rule.host.as_deref()
+}
+
+fn prefix_rule_path<T>(rule: &PrefixRule<T>) -> &str {
+    rule.prefix.as_str()
+}
+
+fn finalize_prefix_rules<T>(
+    rules: &mut [PrefixRule<T>],
+    dup_err: &'static str,
+) -> Result<(), ProxyError> {
+    sort_and_dedup_host_prefixes(
+        rules,
+        prepare_prefix_rule,
+        prefix_rule_host,
+        prefix_rule_path,
+        dup_err,
+    )
 }
 
 fn match_prefix_rule<'a, T>(
@@ -1719,7 +1794,7 @@ fn match_prefix_rule<'a, T>(
     None
 }
 
-fn prefix_matches_path(prefix: &str, path: &str) -> bool {
+pub(crate) fn prefix_matches_path(prefix: &str, path: &str) -> bool {
     if prefix == "/" {
         return true;
     }
@@ -1730,7 +1805,7 @@ fn prefix_matches_path(prefix: &str, path: &str) -> bool {
     }
 }
 
-fn split_optional_host_and_path(raw: &str) -> Result<(Option<String>, &str), ProxyError> {
+pub(crate) fn split_optional_host_and_path(raw: &str) -> Result<(Option<String>, &str), ProxyError> {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') {
         return Ok((None, trimmed));
@@ -1825,7 +1900,7 @@ pub fn strip_host_port(host_header: &str) -> &str {
     }
 }
 
-fn validate_slash_path<'a>(
+pub(crate) fn validate_slash_path<'a>(
     raw: &'a str,
     forbid_backslash: bool,
     slash_err: &'static str,

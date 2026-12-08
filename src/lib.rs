@@ -24,6 +24,8 @@ pub mod ebpf_bvpn;
 #[forbid(unsafe_code)]
 pub mod proxy;
 #[forbid(unsafe_code)]
+pub mod static_dir;
+#[forbid(unsafe_code)]
 pub mod udp_lb;
 pub mod udp_sockbuf;
 #[forbid(unsafe_code)]
@@ -44,6 +46,7 @@ pub use oblivious_shaper::{
     MAX_COVER_BW_RATIO,
 };
 pub use proxy::{ProxyHandle, ProxyServer, ProxyStats, StatsSnapshot};
+pub use static_dir::StaticDirMount;
 pub use ratelimit::{ConnGuard, IpConnLimiter, RateLimiter, TrustedProxyNet};
 pub use tls::{LeafCertIntegrity, TlsCertStore, TlsClientStream};
 pub use udp_lb::{

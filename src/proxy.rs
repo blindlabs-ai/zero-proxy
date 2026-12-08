@@ -23,7 +23,8 @@ use crate::bypass_hooks::{
     BypassDispatchTable, PacketMeta,
 };
 use crate::umem_handoff::AlignedUmemSpscRing;
-use crate::config::{strip_host_port, ProxyConfig, StaticRoute, STREAM_BUFFER_BYTES};
+use crate::config::{strip_host_port, ProxyConfig, STREAM_BUFFER_BYTES};
+use crate::static_dir::resolve_static_dir_file;
 use crate::error::ProxyError;
 use crate::http::{
     content_type_for_path, parse_request, parse_response_head, scan_header_terminator,
@@ -401,7 +402,8 @@ impl ProxyState {
 
     fn reload_all(&self) -> Result<(), ProxyError> {
         let cur = self.current_config();
-        let next = cur.reload_from_file()?;
+        let mut next = cur.reload_from_file()?;
+        next.canonicalize_static_dirs()?;
         let next_nets = Arc::new(parse_trusted_nets(&next)?);
         let next_pools_vec = build_route_pools(&next);
         let next_pools = Arc::new(next_pools_vec.clone());
@@ -628,6 +630,7 @@ impl ProxyServer {
     /// rate limiter, and binds primary (and optional HTTP `:80` and loopback admin) TCP listeners.
     pub fn bind(mut config: ProxyConfig) -> Result<Self, ProxyError> {
         config.finalize()?;
+        config.canonicalize_static_dirs()?;
         let limiter = Arc::new(RateLimiter::new(
             config.rate_limit_shards,
             config.rate_limit_rps,
@@ -1959,25 +1962,57 @@ fn handle_single_request(ctx: &mut RequestCtx<'_>) -> Result<RequestOutcome, (Pr
         });
     }
 
-    // 5. Static file serving (host-scoped or wildcard) with StaticDigestCache + 304 Not Modified.
-    if let Some(static_route) = ctx.cfg.match_static_for_host(req_host, req.target) {
+    // 5. Static file serving (exact `static` override first, then longest-prefix `static_dir`)
+    //    with StaticDigestCache + 304 Not Modified.
+    let resolved_static: Option<(&str, PathBuf)> =
+        if let Some(static_route) = ctx.cfg.match_static_for_host(req_host, req.target) {
+            Some((static_route.path.as_str(), static_route.file_path.clone()))
+        } else if let Some(mount) = ctx.cfg.match_static_dir_for_host(req_host, req.target) {
+            let route_wins = ctx
+                .cfg
+                .match_route_index_for_host(req_host, req.target)
+                .map(|(idx, _)| {
+                    let r = &ctx.cfg.routes[idx];
+                    r.prefix.len() > mount.url_prefix.len()
+                        || (r.prefix.len() == mount.url_prefix.len()
+                            && r.host.is_some()
+                            && mount.host.is_none())
+                })
+                .unwrap_or(false);
+            if route_wins {
+                None
+            } else {
+                if !req.method.eq_ignore_ascii_case("GET") && !is_head {
+                    return Err((ProxyError::MethodNotAllowed, None));
+                }
+                let file_path =
+                    resolve_static_dir_file(mount, req.target).map_err(|e| (e, None))?;
+                Some((req_path, file_path))
+            }
+        } else {
+            None
+        };
+
+    if let Some((cors_path, file_path)) = resolved_static {
         if !req.method.eq_ignore_ascii_case("GET") && !is_head {
             return Err((ProxyError::MethodNotAllowed, None));
         }
+        let allow_cors = ctx.cfg.static_allows_cors(cors_path);
         let if_none_match = req.header("if-none-match").map(str::to_owned);
         let req_header_end = req.header_end;
         let req_content_length = req.content_length;
         let req_is_chunked = req.is_chunked;
-        serve_static_file(
-            ctx,
-            static_route,
-            is_head,
-            if_none_match.as_deref(),
-            keep_alive_allowed && !req_is_chunked && req_content_length.unwrap_or(0) == 0,
-        )
-        .map_err(|e| (e, None))?;
         let keep_alive =
             keep_alive_allowed && !req_is_chunked && req_content_length.unwrap_or(0) == 0;
+        serve_static_path(
+            ctx,
+            &file_path,
+            allow_cors,
+            is_head,
+            if_none_match.as_deref(),
+            keep_alive,
+        )
+        .map_err(|e| (e, None))?;
         let leftover_len = compact_leftover_if_keepalive(ctx, req_header_end, keep_alive);
         return Ok(RequestOutcome {
             keep_alive,
@@ -3306,14 +3341,15 @@ fn write_json_manifest_response(
     Ok(())
 }
 
-fn serve_static_file(
+fn serve_static_path(
     ctx: &mut RequestCtx<'_>,
-    route: &StaticRoute,
+    file_path: &Path,
+    allow_cors: bool,
     is_head: bool,
     if_none_match: Option<&str>,
     keep_alive: bool,
 ) -> Result<(), ProxyError> {
-    let mut file = File::open(&route.file_path).map_err(|_| ProxyError::NotFound)?;
+    let mut file = File::open(file_path).map_err(|_| ProxyError::NotFound)?;
     let meta = file.metadata().map_err(|_| ProxyError::NotFound)?;
     if !meta.is_file() {
         return Err(ProxyError::Forbidden);
@@ -3322,7 +3358,7 @@ fn serve_static_file(
     let mtime_ns = file_mtime_ns(&meta);
     let (cached, cache_hit) = get_or_compute_static_digest(
         ctx.state,
-        &route.file_path,
+        file_path,
         &mut file,
         file_len,
         mtime_ns,
@@ -3336,7 +3372,6 @@ fn serve_static_file(
     }
 
     let is_tls = ctx.client.is_tls();
-    let allow_cors = ctx.cfg.static_allows_cors(&route.path);
 
     if let Some(inm) = if_none_match {
         if etag_matches(inm, &cached.etag) {
@@ -3363,7 +3398,7 @@ fn serve_static_file(
         file.seek(SeekFrom::Start(0))?;
     }
 
-    let content_type = content_type_for_path(&route.file_path);
+    let content_type = content_type_for_path(file_path);
     let head_len = write_static_response_head_cached(
         ctx.out_buf,
         content_type,

@@ -37,11 +37,12 @@ fn main() -> ExitCode {
         "HTTP/1.1"
     };
     eprintln!(
-        "zero-proxy listening on {} [{}] ({} routes, {} static, {} redirects, {} path_redirects, max_body={}B, rps={}, burst={}, max_conns_per_ip={}, drain={}ms)",
+        "zero-proxy listening on {} [{}] ({} routes, {} static, {} static_dir, {} redirects, {} path_redirects, max_body={}B, rps={}, burst={}, max_conns_per_ip={}, drain={}ms)",
         server.local_addr(),
         mode,
         cfg.routes.len(),
         cfg.static_routes.len(),
+        cfg.static_dirs.len(),
         cfg.redirects.len(),
         cfg.path_redirects.len(),
         cfg.max_body_bytes,
@@ -137,6 +138,18 @@ fn main() -> ExitCode {
             eprintln!("  static {} {} -> {}", host, st.path, st.file_path.display());
         } else {
             eprintln!("  static {} -> {}", st.path, st.file_path.display());
+        }
+    }
+    for sd in &cfg.static_dirs {
+        if let Some(ref host) = sd.host {
+            eprintln!(
+                "  static_dir {} {} -> {}",
+                host,
+                sd.url_prefix,
+                sd.fs_dir.display()
+            );
+        } else {
+            eprintln!("  static_dir {} -> {}", sd.url_prefix, sd.fs_dir.display());
         }
     }
     for redir in &cfg.redirects {

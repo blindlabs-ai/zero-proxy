@@ -1,0 +1,16 @@
+# Zero-Proxy O(1) Directory Mounts (Collapses 291 Manual Static Lines to <= 15 Directives)
+#
+# Exact `static` routes take priority over `static_dir` mounts (e.g., /.well-known/ or root overrides).
+# `static_dir` mounts serve any new asset dropped into the mounted tree immediately with zero config edits,
+# while failing closed on `..`, `%2e`/`%2f`/`\`, NUL, hidden dotfiles (`.git`, `.env`), `.bak`/`_pre_`/`.tmp`/`.swp`/`~`,
+# directory listings without `index.html`, and symlinks escaping `canon_root`.
+
+# blindlabs.ai flagship site + shared mesh assets
+static blindlabs.ai /=/srv/blindlabs/index.html
+static_dir blindlabs.ai /shared/mesh/v1=/srv/blindlabs/shared/mesh/v1
+static_dir blindlabs.ai /=/srv/blindlabs
+
+# blindvpn.lol product site + shared mesh assets
+static blindvpn.lol /=/srv/blindlabs/vpn/index.html
+static_dir blindvpn.lol /shared/mesh/v1=/srv/blindlabs/shared/mesh/v1
+static_dir blindvpn.lol /=/srv/blindlabs/vpn
