@@ -2659,7 +2659,7 @@ mod tests {
         assert!(sig384.iter().any(|&b| b != 0));
 
         let mut csr384 = p384
-            .create_csr_der(&["blindlabs.ai".to_owned(), "api.blindlabs.ai".to_owned()])
+            .create_csr_der(&["example.com".to_owned(), "api.example.com".to_owned()])
             .expect("create P-384 CSR DER");
         assert_eq!(csr384[0], 0x30);
         let csr_curve = verify_csr_der_curve(&csr384).expect("verify P-384 CSR signature");

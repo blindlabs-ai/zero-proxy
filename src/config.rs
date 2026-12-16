@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::error::ProxyError;
 use crate::lb::{validate_health_header, LbStrategy};
 use crate::oblivious_shaper::{
-    ShaperSettings, DEFAULT_OBLIVIOUS_COVER_CAP, DEFAULT_OBLIVIOUS_FRAME_BYTES,
-    DEFAULT_OBLIVIOUS_QUEUE_CAP, DEFAULT_OBLIVIOUS_SHAPER_HZ, DEFAULT_OBLIVIOUS_SHAPER_PATH,
+    ShaperSettings, DEFAULT_OBLIVIOUS_COVER_CAP, DEFAULT_OBLIVIOUS_COVER_HEADER,
+    DEFAULT_OBLIVIOUS_FRAME_BYTES, DEFAULT_OBLIVIOUS_PAD_HEADER, DEFAULT_OBLIVIOUS_QUEUE_CAP,
+    DEFAULT_OBLIVIOUS_SHAPER_HZ, DEFAULT_OBLIVIOUS_SHAPER_PATH,
 };
 use crate::ratelimit::{parse_cidr, MAX_BURST_TOKENS};
 use crate::static_dir::{
@@ -245,6 +246,8 @@ pub struct ProxyConfig {
     pub oblivious_cover_cap: f64,
     pub oblivious_queue_cap: usize,
     pub oblivious_shaper_path: String,
+    pub oblivious_pad_header: String,
+    pub oblivious_cover_header: String,
     pub oblivious_poisson_jitter: bool,
 }
 
@@ -285,6 +288,8 @@ impl fmt::Debug for ProxyConfig {
             .field("oblivious_cover_cap", &self.oblivious_cover_cap)
             .field("oblivious_queue_cap", &self.oblivious_queue_cap)
             .field("oblivious_shaper_path", &self.oblivious_shaper_path)
+            .field("oblivious_pad_header", &self.oblivious_pad_header)
+            .field("oblivious_cover_header", &self.oblivious_cover_header)
             .field("oblivious_poisson_jitter", &self.oblivious_poisson_jitter)
             .finish_non_exhaustive()
     }
@@ -353,6 +358,8 @@ impl Default for ProxyConfig {
             oblivious_cover_cap: DEFAULT_OBLIVIOUS_COVER_CAP,
             oblivious_queue_cap: DEFAULT_OBLIVIOUS_QUEUE_CAP,
             oblivious_shaper_path: DEFAULT_OBLIVIOUS_SHAPER_PATH.to_owned(),
+            oblivious_pad_header: DEFAULT_OBLIVIOUS_PAD_HEADER.to_owned(),
+            oblivious_cover_header: DEFAULT_OBLIVIOUS_COVER_HEADER.to_owned(),
             oblivious_poisson_jitter: true,
         }
     }
@@ -552,6 +559,12 @@ impl ProxyConfig {
                 }
                 "--oblivious-shaper-path" => {
                     cfg.oblivious_shaper_path = val.trim().to_owned();
+                }
+                "--oblivious-pad-header" => {
+                    cfg.oblivious_pad_header = val.trim().to_owned();
+                }
+                "--oblivious-cover-header" => {
+                    cfg.oblivious_cover_header = val.trim().to_owned();
                 }
                 "--oblivious-poisson-jitter" => {
                     cfg.oblivious_poisson_jitter =
@@ -819,6 +832,12 @@ impl ProxyConfig {
                 }
                 "oblivious_shaper_path" => {
                     self.oblivious_shaper_path = val.trim().to_owned();
+                }
+                "oblivious_pad_header" => {
+                    self.oblivious_pad_header = val.trim().to_owned();
+                }
+                "oblivious_cover_header" => {
+                    self.oblivious_cover_header = val.trim().to_owned();
                 }
                 "oblivious_poisson_jitter" => {
                     self.oblivious_poisson_jitter =
@@ -1393,6 +1412,8 @@ impl ProxyConfig {
             cover_cap: self.oblivious_cover_cap,
             queue_cap: self.oblivious_queue_cap,
             path: self.oblivious_shaper_path.clone(),
+            pad_header: self.oblivious_pad_header.clone(),
+            cover_header: self.oblivious_cover_header.clone(),
             poisson_jitter: self.oblivious_poisson_jitter,
         }
     }
@@ -1696,7 +1717,9 @@ impl ProxyConfig {
            --oblivious-shaper-frame-bytes <n> Fixed wire frame size in bytes (default: 4096)\n\
            --oblivious-cover-cap <ratio>    Max cover-to-real amplification cap (default: 4.0)\n\
            --oblivious-queue-cap <n>        Bounded FIFO queue capacity before HTTP 429 (default: 64)\n\
-           --oblivious-shaper-path <path>   Endpoint path shaped by L4 multiplexer (default: /api/v1/blind/opaque/query)\n\
+           --oblivious-shaper-path <path>   Endpoint path shaped by L4 multiplexer (default: /api/v1/oblivious)\n\
+           --oblivious-pad-header <name>    Header name recording appended pad bytes (default: X-Oblivious-Pad)\n\
+           --oblivious-cover-header <name>  Header name tagging synthetic cover frames (default: X-Oblivious-Cover)\n\
            --oblivious-poisson-jitter <b>   Use exponential Poisson pacing (default: true)\n\
            -h, --help                       Print this help message\n"
     }
@@ -1736,7 +1759,7 @@ pub(crate) fn sort_and_dedup_host_prefixes<T>(
             .cmp(&prefix_of(a).len())
             .then_with(|| host_of(b).is_some().cmp(&host_of(a).is_some()))
             .then_with(|| host_of(a).cmp(&host_of(b)))
-            .then_with(|| prefix_of(a).cmp(&prefix_of(b)))
+            .then_with(|| prefix_of(a).cmp(prefix_of(b)))
     });
     for pair in items.windows(2) {
         if host_of(&pair[0]) == host_of(&pair[1]) && prefix_of(&pair[0]) == prefix_of(&pair[1]) {

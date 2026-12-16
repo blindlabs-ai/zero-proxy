@@ -190,7 +190,7 @@ fn dynamic_asset_drop_headers_cache_304_and_counterfactual_byte_mutation() {
         ..ProxyConfig::default()
     };
     cfg.add_static_dir_spec(&format!(
-        "blindlabs.ai /shared/mesh/v1={}",
+        "example.com /shared/mesh/v1={}",
         mount_dir.display()
     ))
     .expect("valid static_dir");
@@ -204,7 +204,7 @@ fn dynamic_asset_drop_headers_cache_304_and_counterfactual_byte_mutation() {
     let (st1, head1, body1) = send_http(
         proxy.addr(),
         "GET",
-        "blindlabs.ai",
+        "example.com",
         "/shared/mesh/v1/new_asset.js?v=1",
         "",
     );
@@ -241,7 +241,7 @@ fn dynamic_asset_drop_headers_cache_304_and_counterfactual_byte_mutation() {
     let (st_hit, head_hit, _) = send_http(
         proxy.addr(),
         "GET",
-        "blindlabs.ai",
+        "example.com",
         "/shared/mesh/v1/new_asset.js",
         "",
     );
@@ -254,7 +254,7 @@ fn dynamic_asset_drop_headers_cache_304_and_counterfactual_byte_mutation() {
     let (st_304, head_304, body_304) = send_http(
         proxy.addr(),
         "GET",
-        "blindlabs.ai",
+        "example.com",
         "/shared/mesh/v1/new_asset.js",
         &inm_hdr,
     );
@@ -269,7 +269,7 @@ fn dynamic_asset_drop_headers_cache_304_and_counterfactual_byte_mutation() {
     let (st2, head2, body2) = send_http(
         proxy.addr(),
         "GET",
-        "blindlabs.ai",
+        "example.com",
         "/shared/mesh/v1/new_asset.js",
         "",
     );
@@ -324,12 +324,12 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
         rate_limit_rps: 0,
         ..ProxyConfig::default()
     };
-    cfg.add_static_dir_spec(&format!("blindlabs.ai /={}", root.display()))
+    cfg.add_static_dir_spec(&format!("example.com /={}", root.display()))
         .expect("valid root mount");
     // Explicit `static` route for .well-known/security.txt MUST still be allowed.
     let security_txt = root.join("ok.txt");
     cfg.add_static_spec(&format!(
-        "blindlabs.ai /.well-known/security.txt={}",
+        "example.com /.well-known/security.txt={}",
         security_txt.display()
     ))
     .expect("valid explicit static");
@@ -361,7 +361,7 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
         "/missing.js",
     ];
     for target in blocked_targets {
-        let (st, _, body) = send_http(proxy.addr(), "GET", "blindlabs.ai", target, "");
+        let (st, _, body) = send_http(proxy.addr(), "GET", "example.com", target, "");
         assert!(
             st == 403 || st == 404,
             "target {} unexpectedly returned {} (body={:?})",
@@ -381,12 +381,12 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
 
     // Backslash is rejected fail-closed at HTTP parser layer (400) AND inside resolve_static_dir_file (403).
     let (st_bs, _, body_bs) =
-        send_http(proxy.addr(), "GET", "blindlabs.ai", "/no_index\\data.json", "");
+        send_http(proxy.addr(), "GET", "example.com", "/no_index\\data.json", "");
     assert!(st_bs == 400 || st_bs == 403 || st_bs == 404);
     assert!(!body_bs.contains("true"));
 
     let direct_mount = StaticDirMount {
-        host: Some("blindlabs.ai".to_owned()),
+        host: Some("example.com".to_owned()),
         url_prefix: "/".to_owned(),
         fs_dir: root.clone(),
         canon_root: Some(fs::canonicalize(&root).expect("canon root")),
@@ -410,7 +410,7 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
 
     // Valid directory index and explicit .well-known static override succeed.
     let (st_idx, head_idx, body_idx) =
-        send_http(proxy.addr(), "GET", "blindlabs.ai", "/with_index/", "");
+        send_http(proxy.addr(), "GET", "example.com", "/with_index/", "");
     assert_eq!(st_idx, 200);
     assert_eq!(body_idx, "<h1>OK</h1>");
     assert_eq!(
@@ -421,7 +421,7 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
     let (st_wk, _, body_wk) = send_http(
         proxy.addr(),
         "GET",
-        "blindlabs.ai",
+        "example.com",
         "/.well-known/security.txt",
         "",
     );
@@ -429,7 +429,7 @@ fn fail_closed_traversal_encoded_symlinks_dotfiles_backups_and_dir_listings() {
     assert_eq!(body_wk, "safe\n");
 
     // Non-GET/HEAD method on static_dir returns 405 Method Not Allowed.
-    let (st_post, _, _) = send_http(proxy.addr(), "POST", "blindlabs.ai", "/ok.txt", "");
+    let (st_post, _, _) = send_http(proxy.addr(), "POST", "example.com", "/ok.txt", "");
     assert_eq!(st_post, 405);
 }
 
@@ -562,11 +562,16 @@ fn precedence_and_sighup_reload_laws() {
 }
 
 #[test]
-fn virginia_o1_mounts_snippet_parses_under_fifteen_lines() {
-    let snippet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("configs")
-        .join("virginia_o1_mounts.snippet");
-    let raw = fs::read_to_string(&snippet_path).expect("read virginia_o1_mounts.snippet");
+fn multi_mount_static_dir_snippet_parses_under_fifteen_lines() {
+    let raw = "\
+# Generic O(1) static_dir + explicit .well-known static mount example
+static example.com /.well-known/security.txt=/var/www/security.txt
+static example.com /.well-known/assetlinks.json=/var/www/assetlinks.json
+static_dir example.com /=/var/www/site
+static_dir example.com /shared=/var/www/shared
+static_dir example.com /assets=/var/www/assets
+static_dir docs.example.com /=/var/www/docs
+";
     let directive_lines: Vec<&str> = raw
         .lines()
         .map(str::trim)
@@ -580,7 +585,7 @@ fn virginia_o1_mounts_snippet_parses_under_fifteen_lines() {
 
     let mut cfg = ProxyConfig::default();
     let mut burst_explicit = false;
-    cfg.apply_config_str(&raw, &mut burst_explicit)
+    cfg.apply_config_str(raw, &mut burst_explicit)
         .expect("snippet parses cleanly");
     cfg.finalize().expect("snippet finalizes cleanly");
     assert_eq!(cfg.static_routes.len(), 2);
@@ -590,11 +595,12 @@ fn virginia_o1_mounts_snippet_parses_under_fifteen_lines() {
     let tmp = TempDirGuard::new("cli_flag");
     let zero_proxy::CliAction::Run(cli_cfg) = ProxyConfig::from_args([
         "--static-dir".to_owned(),
-        format!("blindlabs.ai /shared={}", tmp.path().display()),
+        format!("example.com /shared={}", tmp.path().display()),
     ])
     .expect("cli --static-dir") else {
         panic!("expected Run");
     };
     assert_eq!(cli_cfg.static_dirs.len(), 1);
     assert_eq!(cli_cfg.static_dirs[0].url_prefix, "/shared");
+    assert_ne!(cli_cfg.static_dirs.len(), cfg.static_dirs.len());
 }

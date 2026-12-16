@@ -20,7 +20,7 @@ pub mod http;
 pub mod lb;
 #[forbid(unsafe_code)]
 pub mod oblivious_shaper;
-pub mod ebpf_bvpn;
+pub mod bpf_filter;
 #[forbid(unsafe_code)]
 pub mod proxy;
 #[forbid(unsafe_code)]
@@ -32,6 +32,16 @@ pub mod udp_sockbuf;
 #[deny(missing_docs)]
 pub mod umem_handoff;
 pub use acme::AcmeChallengeStore;
+pub use bpf_filter::{
+    attach_udp_magic_socket_filter, build_udp_magic_cbpf_filter, build_udp_magic_xdp_prog,
+    build_udp_session_sk_reuseport_prog, BpfInsn, BpfPluginSpec, UdpMagicFilterSpec,
+    UdpSessionSteerSpec, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES,
+};
+pub use bypass_hooks::{
+    default_bypass_hook, BypassAction, BypassDispatchSnapshot, BypassDispatchTable,
+    DefaultBypassHook, KernelSafetyBypassHook, MagicPrefixUmemHook, PacketMeta, PacketProto,
+    PassThroughBypassHook, StackBypassHook, StaticBypassChain,
+};
 pub use config::{
     CliAction, HostRedirect, PathRedirect, PrefixRule, ProxyConfig, Route, RouteMatch, StaticRoute,
     TlsMinVersion, UdpRoute,
@@ -43,6 +53,7 @@ pub use lb::{
 };
 pub use oblivious_shaper::{
     ObliviousShaper, ObliviousShaperSnapshot, ObliviousShaperStats, ShaperSettings,
+    DEFAULT_OBLIVIOUS_COVER_HEADER, DEFAULT_OBLIVIOUS_PAD_HEADER, DEFAULT_OBLIVIOUS_SHAPER_PATH,
     MAX_COVER_BW_RATIO,
 };
 pub use proxy::{ProxyHandle, ProxyServer, ProxyStats, StatsSnapshot};
@@ -50,9 +61,10 @@ pub use static_dir::StaticDirMount;
 pub use ratelimit::{ConnGuard, IpConnLimiter, RateLimiter, TrustedProxyNet};
 pub use tls::{LeafCertIntegrity, TlsCertStore, TlsClientStream};
 pub use udp_lb::{
-    render_udp_metrics, render_udp_metrics_routes, serve_udp_route, BvpnClientPacket, UdpLbConfig,
-    UdpLbCounters, UdpLbSnapshot, UdpRelay, UdpRelayHandle, DEFAULT_UDP_IDLE_SECS,
-    MAX_UDP_SESSIONS,
+    render_udp_metrics, render_udp_metrics_routes, serve_udp_route,
+    serve_udp_route_with_classifier, FramedMagicUdpClassifier, PassThroughUdpClassifier,
+    UdpClientPacket, UdpDatagramClassifier, UdpLbConfig, UdpLbCounters, UdpLbSnapshot, UdpRelay,
+    UdpRelayHandle, DEFAULT_UDP_IDLE_SECS, MAX_UDP_SESSIONS,
 };
 pub use udp_sockbuf::{
     read_udp_socket_buffers, tune_udp_socket_buffers, UDP_SOCKBUF_LADDER_BYTES,

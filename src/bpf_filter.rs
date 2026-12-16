@@ -1,12 +1,13 @@
-//! Pure-Rust zero-dependency eBPF/XDP + SO_ATTACH_FILTER BVPN0001 magic filter & syscall loader.
+//! Pure-Rust zero-dependency eBPF/XDP + SO_ATTACH_FILTER UDP magic filter & syscall loader.
 //!
-//! Two complementary kernel filtering layers are provided:
-//! 1. Classic cBPF (`SO_ATTACH_FILTER`) via [`build_bvpn_cbpf_socket_filter`] and
-//!    [`attach_bvpn_socket_filter`]: JIT-compiled by `CONFIG_BPF_JIT=y`, works for
-//!    unprivileged daemons (such as `uid 990` `blindproxy` with
-//!    `kernel.unprivileged_bpf_disabled=2`), and drops non-`BVPN0001` UDP traffic
-//!    inside the kernel before `recv_from()`.
-//! 2. Native 64-bit eBPF (`BPF_PROG_TYPE_XDP`) via [`build_bvpn_xdp_prog`],
+//! Two complementary kernel filtering layers are provided, parameterized by any
+//! caller-supplied 8-byte wire magic ([`UdpMagicFilterSpec`]) or session steering
+//! layout ([`UdpSessionSteerSpec`]):
+//! 1. Classic cBPF (`SO_ATTACH_FILTER`) via [`build_udp_magic_cbpf_filter`] and
+//!    [`attach_udp_magic_socket_filter`]: JIT-compiled by `CONFIG_BPF_JIT=y`, works for
+//!    unprivileged daemons (even with `kernel.unprivileged_bpf_disabled=2`), and drops
+//!    non-matching UDP traffic inside the kernel before `recv_from()`.
+//! 2. Native 64-bit eBPF (`BPF_PROG_TYPE_XDP`) via [`build_udp_magic_xdp_prog`],
 //!    [`verify_ebpf_bounds`], and [`bpf_prog_load_xdp`]: verifier-checked XDP
 //!    bytecode for `CAP_BPF` / root attachment on NIC drivers (`virtio_net`).
 
@@ -20,29 +21,105 @@ use crate::xdp::{
     IPV4_FRAG_OFF_MASK, IPV4_MF_FLAG, IPV4_MIN_HDR_BYTES, UDP_HDR_BYTES, XDP_DROP, XDP_PASS,
 };
 
-/// Canonical 8-byte BlindVPN L3 wire magic (`"BVPN0001"`).
-pub const BVPN_MAGIC: [u8; 8] = *b"BVPN0001";
+/// Default minimum accepted UDP payload length in bytes for magic prefix filtering (`10 B`).
+pub const DEFAULT_MIN_MAGIC_PAYLOAD_BYTES: usize = 10;
 
-/// BVPN data datagram message type (`0x01`, matching `wire_packet.rs` and `udp_lb.rs`).
-pub const BVPN_MSG_DATA: u8 = 0x01;
+/// Protocol-agnostic 8-byte UDP payload prefix filter descriptor.
+///
+/// External protocol crates (e.g. tunnels, QUIC gateways, or custom L3 engines)
+/// construct a [`UdpMagicFilterSpec`] to synthesize matching kernel cBPF and XDP
+/// bytecode without hardcoding protocol constants inside `zero-proxy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpMagicFilterSpec {
+    /// Required 8-byte payload prefix at offset `0..8`.
+    pub magic: [u8; 8],
+    /// Minimum accepted UDP payload length in bytes (clamped below at `8`).
+    pub min_payload_bytes: usize,
+}
 
-/// BVPN keepalive datagram message type (`0x02`).
-pub const BVPN_MSG_KEEPALIVE: u8 = 0x02;
+impl UdpMagicFilterSpec {
+    /// Constructs a [`UdpMagicFilterSpec`] from an 8-byte wire magic and minimum payload size.
+    pub const fn new(magic: [u8; 8], min_payload_bytes: usize) -> Self {
+        let min_len = if min_payload_bytes < 8 {
+            8
+        } else {
+            min_payload_bytes
+        };
+        Self {
+            magic,
+            min_payload_bytes: min_len,
+        }
+    }
 
-/// BVPN handshake init datagram message type (`0x10`).
-pub const BVPN_MSG_HANDSHAKE_INIT: u8 = 0x10;
+    /// Big-endian upper 32-bit word of `magic[0..4]`.
+    #[inline(always)]
+    pub const fn magic_hi_be(self) -> u32 {
+        u32::from_be_bytes([self.magic[0], self.magic[1], self.magic[2], self.magic[3]])
+    }
 
-/// Byte offset of LE64 `session_id` inside a `BVPN0001` UDP payload (`[12..20]`).
-pub const BVPN_SESSION_ID_OFFSET: usize = 12;
+    /// Big-endian lower 32-bit word of `magic[4..8]`.
+    #[inline(always)]
+    pub const fn magic_lo_be(self) -> u32 {
+        u32::from_be_bytes([self.magic[4], self.magic[5], self.magic[6], self.magic[7]])
+    }
 
-/// Big-endian upper 32-bit word of [`BVPN_MAGIC`] (`"BVPN"`).
-pub const BVPN_MAGIC_HI_BE: u32 = 0x4256_504E;
+    /// Returns `true` when `payload` satisfies both `min_payload_bytes` and `magic`.
+    #[inline(always)]
+    pub fn matches_payload(self, payload: &[u8]) -> bool {
+        payload.len() >= self.min_payload_bytes
+            && payload.len() >= 8
+            && payload[0] == self.magic[0]
+            && payload[1] == self.magic[1]
+            && payload[2] == self.magic[2]
+            && payload[3] == self.magic[3]
+            && payload[4] == self.magic[4]
+            && payload[5] == self.magic[5]
+            && payload[6] == self.magic[6]
+            && payload[7] == self.magic[7]
+    }
+}
 
-/// Big-endian lower 32-bit word of [`BVPN_MAGIC`] (`"0001"`).
-pub const BVPN_MAGIC_LO_BE: u32 = 0x3030_3031;
+/// Protocol-agnostic `SO_REUSEPORT` core-steering layout descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpSessionSteerSpec {
+    /// Required 8-byte payload magic at offset `0..8`.
+    pub magic: [u8; 8],
+    /// Byte offset of the 1-byte message type tag.
+    pub msg_type_offset: usize,
+    /// Two message type tags eligible for session-id core steering.
+    pub steered_msg_types: [u8; 2],
+    /// Byte offset of the LE64 `session_id` field (at least `8` bytes readable).
+    pub session_id_offset: usize,
+}
 
-/// Minimum accepted UDP payload length in bytes for the cBPF socket filter (`10 B`).
-pub const BVPN_MIN_UDP_PAYLOAD_BYTES: usize = 10;
+impl UdpSessionSteerSpec {
+    /// Constructs a [`UdpSessionSteerSpec`].
+    pub const fn new(
+        magic: [u8; 8],
+        msg_type_offset: usize,
+        steered_msg_types: [u8; 2],
+        session_id_offset: usize,
+    ) -> Self {
+        Self {
+            magic,
+            msg_type_offset,
+            steered_msg_types,
+            session_id_offset,
+        }
+    }
+
+    /// Big-endian upper 32-bit word of `magic[0..4]`.
+    #[inline(always)]
+    pub const fn magic_hi_be(self) -> u32 {
+        u32::from_be_bytes([self.magic[0], self.magic[1], self.magic[2], self.magic[3]])
+    }
+
+    /// Big-endian lower 32-bit word of `magic[4..8]`.
+    #[inline(always)]
+    pub const fn magic_lo_be(self) -> u32 {
+        u32::from_be_bytes([self.magic[4], self.magic[5], self.magic[6], self.magic[7]])
+    }
+}
 
 /// Classic cBPF accept verdict (capture/accept full packet up to 65535 bytes).
 pub const CBPF_ACCEPT_LEN: u32 = 65_535;
@@ -195,28 +272,33 @@ impl BpfInsn {
 }
 
 /// Builds a classic Linux cBPF socket filter (`SO_ATTACH_FILTER`) that accepts
-/// UDP datagrams with `payload.len() >= 10` and `payload[0..8] == b"BVPN0001"`.
+/// UDP datagrams matching `spec.min_payload_bytes` and `spec.magic`.
 ///
 /// On Linux `SOCK_DGRAM` UDP sockets, `sk_filter` positions `skb->data` at the
 /// 8-byte UDP header, so `skb->len == 8 + payload.len()`, `skb[8..12]` is
-/// `"BVPN"`, and `skb[12..16]` is `"0001"`.
-pub fn build_bvpn_cbpf_socket_filter() -> Vec<SockFilter> {
-    let min_skb_len = (UDP_HDR_BYTES + BVPN_MIN_UDP_PAYLOAD_BYTES) as u32;
+/// `spec.magic[0..4]`, and `skb[12..16]` is `spec.magic[4..8]`.
+pub fn build_udp_magic_cbpf_filter(spec: UdpMagicFilterSpec) -> Vec<SockFilter> {
+    let min_payload = if spec.min_payload_bytes < 8 {
+        8
+    } else {
+        spec.min_payload_bytes
+    };
+    let min_skb_len = (UDP_HDR_BYTES + min_payload) as u32;
     let udp_off_hi = UDP_HDR_BYTES as u32;
     let udp_off_lo = (UDP_HDR_BYTES + 4) as u32;
     vec![
         // [0] A = skb->len
         SockFilter::new(CBPF_LD | CBPF_W | CBPF_LEN, 0, 0, 0),
-        // [1] if A >= 18 continue to [2], else jump to [6] (drop)
+        // [1] if A >= min_skb_len continue to [2], else jump to [6] (drop)
         SockFilter::new(CBPF_JMP | CBPF_JGE | CBPF_K, 0, 4, min_skb_len),
         // [2] A = be32(skb[8..12]) == payload[0..4]
         SockFilter::new(CBPF_LD | CBPF_W | CBPF_ABS, 0, 0, udp_off_hi),
-        // [3] if A == "BVPN" continue to [4], else jump to [6] (drop)
-        SockFilter::new(CBPF_JMP | CBPF_JEQ | CBPF_K, 0, 2, BVPN_MAGIC_HI_BE),
+        // [3] if A == magic_hi_be continue to [4], else jump to [6] (drop)
+        SockFilter::new(CBPF_JMP | CBPF_JEQ | CBPF_K, 0, 2, spec.magic_hi_be()),
         // [4] A = be32(skb[12..16]) == payload[4..8]
         SockFilter::new(CBPF_LD | CBPF_W | CBPF_ABS, 0, 0, udp_off_lo),
-        // [5] if A == "0001" jump to [7] (accept), else fall through to [6] (drop)
-        SockFilter::new(CBPF_JMP | CBPF_JEQ | CBPF_K, 1, 0, BVPN_MAGIC_LO_BE),
+        // [5] if A == magic_lo_be jump to [7] (accept), else fall through to [6] (drop)
+        SockFilter::new(CBPF_JMP | CBPF_JEQ | CBPF_K, 1, 0, spec.magic_lo_be()),
         // [6] return 0 (drop in kernel)
         SockFilter::new(CBPF_RET | CBPF_K, 0, 0, CBPF_DROP),
         // [7] return 65535 (accept)
@@ -346,13 +428,15 @@ pub fn eval_cbpf_udp_payload(prog: &[SockFilter], udp_payload: &[u8]) -> u32 {
     CBPF_DROP
 }
 
-/// Attaches the `BVPN0001` classic cBPF filter (`SO_ATTACH_FILTER`) to `sock`.
+/// Attaches a classic cBPF magic filter (`SO_ATTACH_FILTER`) to `sock`.
 ///
-/// Works for unprivileged processes (e.g. `uid 990` `blindproxy` with
-/// `kernel.unprivileged_bpf_disabled = 2`) and drops non-`BVPN0001` UDP
-/// garbage inside the Linux kernel BPF JIT before `recv_from()`.
-pub fn attach_bvpn_socket_filter(sock: &UdpSocket) -> io::Result<()> {
-    os_impl::attach_bvpn_socket_filter_impl(sock)
+/// Works for unprivileged processes (even with `kernel.unprivileged_bpf_disabled = 2`)
+/// and drops non-matching UDP payloads inside the Linux kernel BPF JIT before `recv_from()`.
+pub fn attach_udp_magic_socket_filter(
+    sock: &UdpSocket,
+    spec: UdpMagicFilterSpec,
+) -> io::Result<()> {
+    os_impl::attach_udp_magic_socket_filter_impl(sock, spec)
 }
 
 struct XdpAsm {
@@ -435,13 +519,21 @@ impl XdpAsm {
 
 /// Builds a verifier-clean 64-bit Linux eBPF `BPF_PROG_TYPE_XDP` program that
 /// inspects Ethernet + IPv4 (`0x0800`) + unfragmented UDP (`17`) targeting
-/// `vpn_ports` (e.g. `[443, 51820]`), verifies the 8-byte `BVPN0001` magic,
-/// returns `XDP_PASS` (`2`) for valid `BVPN0001` or non-VPN traffic, and
-/// returns `XDP_DROP` (`1`) for spoofed/truncated/junk UDP on `vpn_ports`.
-pub fn build_bvpn_xdp_prog(vpn_ports: [u16; 2]) -> Vec<BpfInsn> {
+/// `filtered_ports`, verifies `spec.magic` (and minimum length), returns
+/// `XDP_PASS` (`2`) for valid matching frames or traffic on other ports, and
+/// returns `XDP_DROP` (`1`) for spoofed/truncated/junk UDP on `filtered_ports`.
+pub fn build_udp_magic_xdp_prog(
+    filtered_ports: [u16; 2],
+    spec: UdpMagicFilterSpec,
+) -> Vec<BpfInsn> {
     let mut asm = XdpAsm::new();
     let mut pass_jumps = Vec::with_capacity(12);
     let mut drop_jumps = Vec::with_capacity(4);
+    let min_payload = if spec.min_payload_bytes < 8 {
+        8
+    } else {
+        spec.min_payload_bytes
+    };
 
     // R6 = ctx->data, R7 = ctx->data_end
     asm.ldx(EBPF_W, R6, R1, 0);
@@ -483,32 +575,32 @@ pub fn build_bvpn_xdp_prog(vpn_ports: [u16; 2]) -> Vec<BpfInsn> {
     asm.alu64_reg(EBPF_ADD, R6, R1);
     asm.bounds_check(R6, UDP_HDR_BYTES, &mut pass_jumps);
 
-    // Check UDP destination port against vpn_ports[0] or vpn_ports[1]
+    // Check UDP destination port against filtered_ports[0] or filtered_ports[1]
     asm.ldx(EBPF_H, R3, R6, 2);
     asm.bswap(R3, 16);
-    let j_port0 = asm.jmp_imm(EBPF_JEQ, R3, i32::from(vpn_ports[0]));
-    pass_jumps.push(asm.jmp_imm(EBPF_JNE, R3, i32::from(vpn_ports[1])));
+    let j_port0 = asm.jmp_imm(EBPF_JEQ, R3, i32::from(filtered_ports[0]));
+    pass_jumps.push(asm.jmp_imm(EBPF_JNE, R3, i32::from(filtered_ports[1])));
     asm.patch_to_here(j_port0);
 
-    // Traffic on a VPN port must have at least UDP(8) + BVPN_MAGIC(8) = 16 B
-    asm.bounds_check(R6, UDP_HDR_BYTES + BVPN_MAGIC.len(), &mut drop_jumps);
+    // Traffic on a filtered port must carry at least UDP(8) + min_payload
+    asm.bounds_check(R6, UDP_HDR_BYTES + min_payload, &mut drop_jumps);
 
-    // Check payload[0..4] == "BVPN"
+    // Check payload[0..4] == spec.magic[0..4]
     asm.ldx(EBPF_W, R1, R6, UDP_HDR_BYTES as i16);
     asm.bswap(R1, 32);
-    drop_jumps.push(asm.jmp_imm(EBPF_JNE, R1, BVPN_MAGIC_HI_BE as i32));
+    drop_jumps.push(asm.jmp_imm(EBPF_JNE, R1, spec.magic_hi_be() as i32));
 
-    // Check payload[4..8] == "0001"
+    // Check payload[4..8] == spec.magic[4..8]
     asm.ldx(EBPF_W, R1, R6, (UDP_HDR_BYTES + 4) as i16);
     asm.bswap(R1, 32);
-    drop_jumps.push(asm.jmp_imm(EBPF_JNE, R1, BVPN_MAGIC_LO_BE as i32));
+    drop_jumps.push(asm.jmp_imm(EBPF_JNE, R1, spec.magic_lo_be() as i32));
 
-    // Pass block (valid BVPN0001 or non-VPN traffic)
+    // Pass block (valid matching frame or non-filtered traffic)
     asm.patch_all(&pass_jumps);
     asm.mov64_imm(R0, XDP_PASS as i32);
     asm.exit();
 
-    // Drop block (truncated/spoofed/junk UDP on VPN port)
+    // Drop block (truncated/spoofed/junk UDP on filtered port)
     asm.patch_all(&drop_jumps);
     asm.mov64_imm(R0, XDP_DROP as i32);
     asm.exit();
@@ -630,7 +722,7 @@ pub fn xdp_prog_preserves_control_plane(prog: &[BpfInsn]) -> Result<(), &'static
     Ok(())
 }
 
-/// Scoped Linux eBPF plugin attachment slots for BlindVPN.
+/// Scoped Linux eBPF plugin attachment slots.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginSlot {
@@ -646,9 +738,9 @@ pub enum PluginSlot {
     StructOpsCc = 5,
 }
 
-/// Verified metadata descriptor for a BlindVPN eBPF kernel plugin.
+/// Verified metadata descriptor for a generic eBPF kernel plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BvpnPluginSpec {
+pub struct BpfPluginSpec {
     /// Target kernel attachment slot.
     pub slot: PluginSlot,
     /// Fail-closed gate requiring static verifier acceptance before `bpf_link_update`.
@@ -659,8 +751,8 @@ pub struct BvpnPluginSpec {
     pub insn_count: usize,
 }
 
-impl BvpnPluginSpec {
-    /// Constructs a [`BvpnPluginSpec`] from `prog`, verifying bounds when `verified_only` is true.
+impl BpfPluginSpec {
+    /// Constructs a [`BpfPluginSpec`] from `prog`, verifying bounds when `verified_only` is true.
     pub fn from_prog(
         slot: PluginSlot,
         verified_only: bool,
@@ -697,53 +789,60 @@ pub fn compute_prog_sha256(prog: &[BpfInsn]) -> [u8; 32] {
     hasher.finalize()
 }
 
-/// Builds a verifier-clean 64-bit eBPF `BPF_PROG_TYPE_SK_REUSEPORT` program that
-/// inspects the `BVPN0001` UDP payload (`[0..8]` magic, `[8]` `msg_type`,
-/// `[12..20]` LE64 `session_id`):
-/// - For `BVPN_MSG_DATA` (`0x01`) or `BVPN_MSG_KEEPALIVE` (`0x02`), computes
-///   `core_id = (session_id & 0xFF) % n_cores` matching `pool16` congruence classes.
-/// - For `BVPN_MSG_HANDSHAKE_INIT` (`0x10`), unknown `msg_type`, or truncated/non-BVPN
-///   payloads, routes deterministically to core `0`.
-pub fn build_bvpn_sk_reuseport_prog(n_cores: u32) -> Vec<BpfInsn> {
+/// Builds a verifier-clean 64-bit eBPF `BPF_PROG_TYPE_SK_REUSEPORT` program
+/// parameterized by [`UdpSessionSteerSpec`]:
+/// - For payloads matching `spec.magic` and either of `spec.steered_msg_types`,
+///   computes `core_id = (payload[spec.session_id_offset] & 0xFF) % n_cores`.
+/// - For all other message types or truncated/non-matching payloads, routes
+///   deterministically to core `0`.
+pub fn build_udp_session_sk_reuseport_prog(
+    spec: UdpSessionSteerSpec,
+    n_cores: u32,
+) -> Vec<BpfInsn> {
     let cores = n_cores.max(1);
     let mut asm = XdpAsm::new();
     let mut default_jumps = Vec::with_capacity(6);
+    let need_bytes = spec
+        .session_id_offset
+        .saturating_add(8)
+        .max(spec.msg_type_offset.saturating_add(1))
+        .max(8);
 
     // R6 = ctx->data, R7 = ctx->data_end
     asm.ldx(EBPF_W, R6, R1, 0);
     asm.ldx(EBPF_W, R7, R1, 4);
 
-    // Bounds check 20 B covering magic[0..8], msg_type[8], flags[9], len[10..12], session_id[12..20].
-    asm.bounds_check(R6, BVPN_SESSION_ID_OFFSET + 8, &mut default_jumps);
+    // Bounds check covering magic[0..8], msg_type, and session_id[offset..offset+8].
+    asm.bounds_check(R6, need_bytes, &mut default_jumps);
 
-    // Check payload[0..4] == "BVPN"
+    // Check payload[0..4] == spec.magic[0..4]
     asm.ldx(EBPF_W, R1, R6, 0);
     asm.bswap(R1, 32);
-    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, BVPN_MAGIC_HI_BE as i32));
+    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, spec.magic_hi_be() as i32));
 
-    // Check payload[4..8] == "0001"
+    // Check payload[4..8] == spec.magic[4..8]
     asm.ldx(EBPF_W, R1, R6, 4);
     asm.bswap(R1, 32);
-    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, BVPN_MAGIC_LO_BE as i32));
+    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, spec.magic_lo_be() as i32));
 
-    // Check msg_type == BVPN_MSG_DATA (0x01) or BVPN_MSG_KEEPALIVE (0x02)
-    asm.ldx(EBPF_B, R1, R6, 8);
-    let j_data = asm.jmp_imm(EBPF_JEQ, R1, i32::from(BVPN_MSG_DATA));
-    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, i32::from(BVPN_MSG_KEEPALIVE)));
-    asm.patch_to_here(j_data);
+    // Check msg_type against steered_msg_types[0] or steered_msg_types[1]
+    asm.ldx(EBPF_B, R1, R6, spec.msg_type_offset as i16);
+    let j_t0 = asm.jmp_imm(EBPF_JEQ, R1, i32::from(spec.steered_msg_types[0]));
+    default_jumps.push(asm.jmp_imm(EBPF_JNE, R1, i32::from(spec.steered_msg_types[1])));
+    asm.patch_to_here(j_t0);
 
     // Session steering: core_id = (session_id & 0xFF) % n_cores
     if cores <= 1 {
         asm.mov64_imm(R0, 0);
     } else {
-        asm.ldx(EBPF_B, R0, R6, BVPN_SESSION_ID_OFFSET as i16);
+        asm.ldx(EBPF_B, R0, R6, spec.session_id_offset as i16);
         if let Ok(cores_i32) = i32::try_from(cores) {
             asm.alu32_imm(EBPF_MOD, R0, cores_i32);
         }
     }
     asm.exit();
 
-    // Deterministic default core 0 for MSG_HANDSHAKE_INIT / unknown / short payloads
+    // Deterministic default core 0 for handshakes / unknown / short payloads
     asm.patch_all(&default_jumps);
     asm.mov64_imm(R0, 0);
     asm.exit();
@@ -798,7 +897,7 @@ pub fn bpf_link_update(link_fd: i32, new_prog_fd: i32, old_prog_fd: i32) -> io::
 /// Fail-closed wrapper for [`bpf_link_update`] that rejects `spec.verified_only == false`
 /// or empty programs before invoking `SYS_bpf`.
 pub fn bpf_link_update_spec(
-    spec: &BvpnPluginSpec,
+    spec: &BpfPluginSpec,
     link_fd: i32,
     new_prog_fd: i32,
     old_prog_fd: i32,
@@ -826,7 +925,7 @@ mod os_impl {
     use std::net::UdpSocket;
     use std::os::unix::io::AsRawFd;
 
-    use super::{build_bvpn_cbpf_socket_filter, BpfInsn, SockFilter};
+    use super::{build_udp_magic_cbpf_filter, BpfInsn, SockFilter, UdpMagicFilterSpec};
 
     const SOL_SOCKET: c_int = 1;
     const SO_ATTACH_FILTER: c_int = 26;
@@ -884,8 +983,11 @@ mod os_impl {
         fn syscall(number: c_long, ...) -> c_long;
     }
 
-    pub(super) fn attach_bvpn_socket_filter_impl(sock: &UdpSocket) -> io::Result<()> {
-        let filter = build_bvpn_cbpf_socket_filter();
+    pub(super) fn attach_udp_magic_socket_filter_impl(
+        sock: &UdpSocket,
+        spec: UdpMagicFilterSpec,
+    ) -> io::Result<()> {
+        let filter = build_udp_magic_cbpf_filter(spec);
         let Ok(len) = u16::try_from(filter.len()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -937,7 +1039,7 @@ mod os_impl {
             prog_name: [0u8; 16],
             reserved: [0u64; 8],
         };
-        let name = b"bvpn_xdp_magic";
+        let name = b"zpx_xdp_magic";
         attr.prog_name[..name.len()].copy_from_slice(name);
 
         // SAFETY: `attr` is valid 8-byte-aligned memory of `size_of::<BpfAttrProgLoad>()` bytes
@@ -1016,9 +1118,12 @@ mod os_impl {
     use std::io;
     use std::net::UdpSocket;
 
-    use super::BpfInsn;
+    use super::{BpfInsn, UdpMagicFilterSpec};
 
-    pub(super) fn attach_bvpn_socket_filter_impl(_sock: &UdpSocket) -> io::Result<()> {
+    pub(super) fn attach_udp_magic_socket_filter_impl(
+        _sock: &UdpSocket,
+        _spec: UdpMagicFilterSpec,
+    ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "SO_ATTACH_FILTER is only supported on Linux",
@@ -1047,14 +1152,15 @@ mod os_impl {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bvpn_xdp_prog, eval_xdp_prog_frame, xdp_prog_preserves_control_plane, XDP_DROP,
-        XDP_PASS,
+        build_udp_magic_xdp_prog, eval_xdp_prog_frame, xdp_prog_preserves_control_plane,
+        UdpMagicFilterSpec, XDP_DROP, XDP_PASS,
     };
     use crate::xdp::{ETH_P_IP, IPPROTO_UDP, IPV4_MF_FLAG};
 
     #[test]
     fn xdp_prog_always_passes_control_plane_and_first_fragments() {
-        let prog = build_bvpn_xdp_prog([443, 51820]);
+        let spec = UdpMagicFilterSpec::new(*b"TEST0001", 8);
+        let prog = build_udp_magic_xdp_prog([443, 51820], spec);
         xdp_prog_preserves_control_plane(&prog).expect("control plane must always XDP_PASS");
 
         // Fragmented UDP first fragment (MF=1, frag_off=0) targeting port 443 must XDP_PASS.
@@ -1068,7 +1174,7 @@ mod tests {
         mf_frag[36..38].copy_from_slice(&443u16.to_be_bytes());
         assert_eq!(eval_xdp_prog_frame(&prog, &mf_frag), Ok(XDP_PASS));
 
-        // Counterfactual: unfragmented non-BVPN UDP on port 443 must XDP_DROP.
+        // Counterfactual: unfragmented non-matching UDP on port 443 must XDP_DROP.
         mf_frag[20..22].copy_from_slice(&0u16.to_be_bytes());
         assert_eq!(eval_xdp_prog_frame(&prog, &mf_frag), Ok(XDP_DROP));
     }

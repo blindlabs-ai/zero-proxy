@@ -8,20 +8,37 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zero_proxy::{
-    read_udp_socket_buffers, render_udp_metrics, tune_udp_socket_buffers, CliAction, LbStrategy,
-    ProxyConfig, ProxyHandle, ProxyServer, UdpLbConfig, UdpLbCounters, UdpRelay, UpstreamTarget,
-    DEFAULT_UDP_IDLE_SECS,
+    read_udp_socket_buffers, render_udp_metrics, tune_udp_socket_buffers, CliAction,
+    FramedMagicUdpClassifier, LbStrategy, PassThroughBypassHook, ProxyConfig, ProxyHandle,
+    ProxyServer, UdpLbConfig, UdpLbCounters, UdpRelay, UpstreamTarget, DEFAULT_UDP_IDLE_SECS,
 };
 
-const BVPN_MAGIC: [u8; 8] = *b"BVPN0001";
+const DEMO_MAGIC: [u8; 8] = *b"DEMO0001";
 const MSG_DATA: u8 = 0x01;
 const MSG_KEEPALIVE: u8 = 0x02;
 const MSG_HANDSHAKE_INIT: u8 = 0x10;
 const MSG_HANDSHAKE_RESP: u8 = 0x11;
 
+const fn demo_classifier() -> FramedMagicUdpClassifier {
+    FramedMagicUdpClassifier {
+        magic: DEMO_MAGIC,
+        header_min_len: 28,
+        msg_type_offset: 8,
+        msg_handshake_init: MSG_HANDSHAKE_INIT,
+        handshake_init_len: 130,
+        msg_handshake_resp: MSG_HANDSHAKE_RESP,
+        handshake_resp_len: 76,
+        resp_session_id_offset: 42,
+        session_msg_types: [MSG_DATA, MSG_KEEPALIVE],
+        session_min_len: 44,
+        session_id_offset: 12,
+        require_magic: true,
+    }
+}
+
 fn make_handshake_init(tag: u8) -> [u8; 130] {
     let mut pkt = [tag; 130];
-    pkt[..8].copy_from_slice(&BVPN_MAGIC);
+    pkt[..8].copy_from_slice(&DEMO_MAGIC);
     pkt[8] = MSG_HANDSHAKE_INIT;
     pkt[9] = 0;
     pkt
@@ -29,7 +46,7 @@ fn make_handshake_init(tag: u8) -> [u8; 130] {
 
 fn make_handshake_resp(session_id: u64) -> [u8; 76] {
     let mut pkt = [0xAA; 76];
-    pkt[..8].copy_from_slice(&BVPN_MAGIC);
+    pkt[..8].copy_from_slice(&DEMO_MAGIC);
     pkt[8] = MSG_HANDSHAKE_RESP;
     pkt[9] = 0;
     pkt[42..50].copy_from_slice(&session_id.to_le_bytes());
@@ -42,7 +59,7 @@ fn make_handshake_resp(session_id: u64) -> [u8; 76] {
 fn make_data_packet(session_id: u64, counter: u64, payload: &[u8]) -> Vec<u8> {
     let total_len = 28 + payload.len() + 16;
     let mut pkt = vec![0u8; total_len];
-    pkt[..8].copy_from_slice(&BVPN_MAGIC);
+    pkt[..8].copy_from_slice(&DEMO_MAGIC);
     pkt[8] = MSG_DATA;
     pkt[9] = 0;
     pkt[10..12].copy_from_slice(&(payload.len() as u16).to_le_bytes());
@@ -86,7 +103,7 @@ impl MockUdpBackend {
                     Err(_) => break,
                 };
                 rx_clone.fetch_add(1, Ordering::AcqRel);
-                if n == 130 && buf[..8] == BVPN_MAGIC && buf[8] == MSG_HANDSHAKE_INIT {
+                if n == 130 && buf[..8] == DEMO_MAGIC && buf[8] == MSG_HANDSHAKE_INIT {
                     let resp = make_handshake_resp(session_id_to_assign);
                     let _ = sock.send_to(&resp, peer);
                 } else {
@@ -148,7 +165,9 @@ struct RunningProxyGuard {
 
 impl RunningProxyGuard {
     fn start(cfg: ProxyConfig) -> Self {
-        let server = ProxyServer::bind(cfg).expect("bind ProxyServer");
+        let server =
+            ProxyServer::bind_with_safe_layers(cfg, PassThroughBypassHook, demo_classifier())
+                .expect("bind ProxyServer with demo classifier");
         let handle = server.handle();
         let join = thread::spawn(move || {
             server.run().expect("run ProxyServer");
@@ -170,7 +189,7 @@ impl Drop for RunningProxyGuard {
 }
 
 #[test]
-fn real_bvpn_multiclient_handshake_data_roundtrip_and_metrics() {
+fn real_framed_multiclient_handshake_data_roundtrip_and_metrics() {
     let be_a = MockUdpBackend::start(0xCAFE_BABE_0000_0001);
     let be_b = MockUdpBackend::start(0xCAFE_BABE_0000_0002);
 
@@ -201,7 +220,7 @@ fn real_bvpn_multiclient_handshake_data_roundtrip_and_metrics() {
             let mut resp = [0u8; 2048];
             let rlen = client.recv(&mut resp).expect("recv resp");
             assert_eq!(rlen, 76);
-            assert_eq!(&resp[..8], &BVPN_MAGIC);
+            assert_eq!(&resp[..8], &DEMO_MAGIC);
             assert_eq!(resp[8], MSG_HANDSHAKE_RESP);
             let assigned_sid = u64::from_le_bytes(resp[42..50].try_into().expect("sid slice"));
             assert!(
@@ -210,7 +229,7 @@ fn real_bvpn_multiclient_handshake_data_roundtrip_and_metrics() {
             );
 
             for seq in 0..5u64 {
-                let payload = format!("bvpn-client-{}-pkt-{}", cid, seq);
+                let payload = format!("framed-client-{}-pkt-{}", cid, seq);
                 let data = make_data_packet(assigned_sid, seq, payload.as_bytes());
                 client.send(&data).expect("send data");
                 let mut rx = [0u8; 2048];
@@ -250,13 +269,13 @@ fn real_bvpn_multiclient_handshake_data_roundtrip_and_metrics() {
 }
 
 #[test]
-fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
+fn prealloc_magic_filter_drops_junk_without_nat_or_backend_touch() {
     let backend = MockUdpBackend::start(0xDEAD_BEEF);
     let relay_cfg = UdpLbConfig::new(
         "127.0.0.1:0".parse().expect("addr"),
         vec![UpstreamTarget::new(backend.addr, 1)],
     );
-    let relay = UdpRelay::bind(relay_cfg).expect("bind relay");
+    let relay = UdpRelay::bind_classifier(relay_cfg, demo_classifier()).expect("bind relay");
     let listen = relay.local_addr();
     let handle = relay.handle();
     let (_h, join) = relay.spawn().expect("spawn relay");
@@ -266,13 +285,13 @@ fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
         .set_read_timeout(Some(Duration::from_millis(60)))
         .expect("timeout");
 
-    // Send 50 malformed / non-BVPN0001 packets before any session exists.
+    // Send 50 malformed / non-DEMO0001 packets before any session exists.
     for i in 0..50u8 {
         let junk: Vec<u8> = match i % 5 {
             0 => vec![0x42; 12],
             1 => {
                 let mut b = vec![0u8; 64];
-                b[..8].copy_from_slice(b"NOTBVPN!");
+                b[..8].copy_from_slice(b"NOTDEMO!");
                 b[8] = MSG_DATA;
                 b
             }
@@ -284,7 +303,7 @@ fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
             3 => {
                 // Truncated MSG_DATA (43B instead of >= 44B)
                 let mut b = vec![0u8; 43];
-                b[..8].copy_from_slice(&BVPN_MAGIC);
+                b[..8].copy_from_slice(&DEMO_MAGIC);
                 b[8] = MSG_DATA;
                 b
             }
@@ -297,7 +316,7 @@ fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
     }
 
     let expected_userspace_junk = if handle.snapshot().bpf_filter_attached == 1 {
-        // Cases i % 5 == 0 and 1 lack BVPN0001 magic and drop in-kernel via SO_ATTACH_FILTER.
+        // Cases i % 5 == 0 and 1 lack DEMO0001 magic and drop in-kernel via SO_ATTACH_FILTER.
         30
     } else {
         50
@@ -317,7 +336,7 @@ fn prealloc_bvpn_magic_filter_drops_junk_without_nat_or_backend_touch() {
     assert_eq!(junk_snap.packets_out, 0);
     assert_eq!(backend.rx(), 0);
 
-    // Counterfactual: valid 130B BVPN0001 handshake allocates 1 slot and gets 1 reply.
+    // Counterfactual: valid 130B DEMO0001 handshake allocates 1 slot and gets 1 reply.
     let valid_init = make_handshake_init(7);
     client.send_to(&valid_init, listen).expect("send valid");
     let mut resp = [0u8; 2048];
@@ -347,7 +366,7 @@ fn roaming_client_preserves_backend_affinity_via_session_id() {
         ],
     );
     relay_cfg.strategy = LbStrategy::RoundRobin;
-    let relay = UdpRelay::bind(relay_cfg).expect("bind");
+    let relay = UdpRelay::bind_classifier(relay_cfg, demo_classifier()).expect("bind");
     let listen = relay.local_addr();
     let handle = relay.handle();
     let (_h, join) = relay.spawn().expect("spawn");
@@ -388,7 +407,7 @@ fn roaming_client_preserves_backend_affinity_via_session_id() {
 
     // Keepalive with same session_id also stays pinned.
     let mut keepalive = vec![0u8; 44];
-    keepalive[..8].copy_from_slice(&BVPN_MAGIC);
+    keepalive[..8].copy_from_slice(&DEMO_MAGIC);
     keepalive[8] = MSG_KEEPALIVE;
     keepalive[12..20].copy_from_slice(&0xCAFE_BABEu64.to_le_bytes());
     client_lte
@@ -600,8 +619,8 @@ fn config_udp_route_parsing_backward_compat_and_fail_closed() {
 }
 
 #[test]
-fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
-    assert!(DEFAULT_UDP_IDLE_SECS >= 180);
+fn sustained_framed_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
+    const _: () = assert!(DEFAULT_UDP_IDLE_SECS >= 180);
 
     let backend = MockUdpBackend::start(0xB11D_2500_0000_0001);
     let cfg = UdpLbConfig::new(
@@ -612,7 +631,7 @@ fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
     assert!(cfg.pps_limit >= 100_000);
     assert!(cfg.pps_burst >= 65_536);
 
-    let relay = UdpRelay::bind(cfg).expect("bind");
+    let relay = UdpRelay::bind_classifier(cfg, demo_classifier()).expect("bind");
     let listen = relay.local_addr();
     let handle = relay.handle();
     let (_h, join) = relay.spawn().expect("spawn");
@@ -657,7 +676,7 @@ fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
         let mut drained_any = false;
         while let Ok(n) = client.recv(&mut rx_buf) {
             assert_eq!(n, 1464);
-            assert_eq!(&rx_buf[..8], &BVPN_MAGIC);
+            assert_eq!(&rx_buf[..8], &DEMO_MAGIC);
             recvd += 1;
             drained_any = true;
         }
@@ -679,20 +698,20 @@ fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
     assert_eq!(valid_snap.dropped_invalid_magic, 0);
     assert_eq!(valid_snap.rate_limited_drops, 0);
     assert_eq!(valid_snap.transient_send_drops, 0);
-    assert!(valid_snap.packets_in >= BURST_PKTS + 1);
-    assert!(valid_snap.packets_out >= recvd + 1);
+    assert!(valid_snap.packets_in > BURST_PKTS);
+    assert!(valid_snap.packets_out > recvd);
     let backend_rx_before_junk = backend.rx();
-    assert!(backend_rx_before_junk >= BURST_PKTS + 1);
+    assert!(backend_rx_before_junk > BURST_PKTS);
 
     // Counterfactual: invalid-magic junk (dropped in kernel when cBPF attached) and
-    // malformed BVPN0001-prefixed datagrams (dropped in userspace) never reach backend.
+    // malformed DEMO0001-prefixed datagrams (dropped in userspace) never reach backend.
     let raw_junk = [0xDEu8; 64];
-    let mut short_bvpn = [0u8; 43];
-    short_bvpn[..8].copy_from_slice(&BVPN_MAGIC);
-    short_bvpn[8] = MSG_DATA;
+    let mut short_framed = [0u8; 43];
+    short_framed[..8].copy_from_slice(&DEMO_MAGIC);
+    short_framed[8] = MSG_DATA;
     for _ in 0..25 {
         let _ = client.send(&raw_junk);
-        let _ = client.send(&short_bvpn);
+        let _ = client.send(&short_framed);
     }
     let expected_userspace_drops = if valid_snap.bpf_filter_attached == 1 {
         25
@@ -712,7 +731,7 @@ fn sustained_bvpn_1464b_burst_roundtrip_and_invalid_magic_counterfactual() {
     if valid_snap.bpf_filter_attached == 1 {
         assert!(
             junk_snap.dropped_invalid_magic < 50,
-            "kernel cBPF filter must drop raw non-BVPN0001 junk before userspace counter"
+            "kernel cBPF filter must drop raw non-DEMO0001 junk before userspace counter"
         );
     }
     assert_ne!(
@@ -843,17 +862,17 @@ fn socket_tuner_invoked_for_listener_and_upstream_session_counterfactual() {
 }
 
 #[test]
-fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast() {
+fn kernel_cbpf_magic_filter_drops_non_magic_pre_userspace_and_unblocks_stop_fast() {
     let backend = MockUdpBackend::start(0xB11D_4500_0000_0001);
 
-    // 1. require_bvpn_magic = true attaches kernel SO_ATTACH_FILTER on Linux.
+    // 1. Composing FramedMagicUdpClassifier attaches kernel SO_ATTACH_FILTER on Linux.
     let cfg_on = UdpLbConfig::new(
         "127.0.0.1:0".parse().expect("addr"),
         vec![UpstreamTarget::new(backend.addr, 1)],
     );
-    assert!(cfg_on.require_bvpn_magic);
+    assert!(cfg_on.kernel_magic_filter.is_none());
     assert!(!cfg_on.kernel_bypass);
-    let relay_on = UdpRelay::bind(cfg_on).expect("bind relay on");
+    let relay_on = UdpRelay::bind_classifier(cfg_on, demo_classifier()).expect("bind relay on");
     let addr_on = relay_on.local_addr();
     let (handle_on, join_on) = relay_on.spawn().expect("spawn relay on");
 
@@ -870,7 +889,7 @@ fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast(
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("timeout");
     for _ in 0..40 {
-        let _ = client.send_to(b"NOT_BVPN_NOISE_PACKET_1234567890", addr_on);
+        let _ = client.send_to(b"NOT_DEMO_NOISE_PACKET_1234567890", addr_on);
         let _ = client.send_to(b"SHORT", addr_on);
     }
     thread::sleep(Duration::from_millis(40));
@@ -887,7 +906,7 @@ fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast(
     if snap_on.bpf_filter_attached == 1 {
         assert_eq!(
             snap_on.packets_in, 1,
-            "non-BVPN0001 packets must be dropped in kernel before userspace recv_from"
+            "non-DEMO0001 packets must be dropped in kernel before userspace recv_from"
         );
         assert_eq!(snap_on.dropped_invalid_magic, 0);
     }
@@ -898,16 +917,15 @@ fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast(
     let stop_elapsed = stop_start.elapsed();
     assert!(
         stop_elapsed < Duration::from_millis(35),
-        "10B BVPN0001 wake frame must unblock recv_from immediately without 50ms timeout, took {:?}",
+        "10B DEMO0001 wake frame must unblock recv_from immediately without 50ms timeout, took {:?}",
         stop_elapsed
     );
 
-    // 2. Counterfactual: require_bvpn_magic = false leaves bpf_filter_attached == 0 and passes non-BVPN.
-    let mut cfg_off = UdpLbConfig::new(
+    // 2. Counterfactual: default PassThroughUdpClassifier leaves bpf_filter_attached == 0 and passes arbitrary UDP.
+    let cfg_off = UdpLbConfig::new(
         "127.0.0.1:0".parse().expect("addr"),
         vec![UpstreamTarget::new(backend.addr, 1)],
     );
-    cfg_off.require_bvpn_magic = false;
     let relay_off = UdpRelay::bind(cfg_off).expect("bind relay off");
     let addr_off = relay_off.local_addr();
     let (handle_off, join_off) = relay_off.spawn().expect("spawn relay off");
@@ -918,11 +936,11 @@ fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast(
         handle_off.snapshot().bpf_filter_attached
     );
 
-    let raw_payload = b"PLAIN_NON_BVPN_DATAGRAM_PASS_THROUGH";
+    let raw_payload = b"PLAIN_PASS_THROUGH_UDP_DATAGRAM";
     client
         .send_to(raw_payload, addr_off)
-        .expect("send non-bvpn");
-    let n_off = client.recv(&mut resp).expect("recv non-bvpn echo");
+        .expect("send plain udp");
+    let n_off = client.recv(&mut resp).expect("recv plain udp echo");
     assert_eq!(&resp[..n_off], raw_payload);
     assert_eq!(handle_off.snapshot().packets_in, 1);
     assert_eq!(backend.rx(), 2);
@@ -932,7 +950,7 @@ fn kernel_cbpf_magic_filter_drops_non_bvpn_pre_userspace_and_unblocks_stop_fast(
 }
 
 #[test]
-fn bp_udp_reply_progressive_backoff_and_instant_uplink_wakeup() {
+fn udp_reply_progressive_backoff_and_instant_uplink_wakeup() {
     let backend = MockUdpBackend::start(0xB11D_5500_0000_0001);
     let cfg = UdpLbConfig::new(
         "127.0.0.1:0".parse().expect("addr"),

@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![deny(missing_docs)]
-
 //! Ben L. Titzer style compile-time static monomorphized bypass hooks for
 //! zero-copy `BLIND_UMEM0` handoff inside `zero-proxy`.
 //!
@@ -11,27 +8,12 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ebpf_bvpn::{BVPN_MAGIC, BVPN_MIN_UDP_PAYLOAD_BYTES};
+use crate::bpf_filter::UdpMagicFilterSpec;
 use crate::umem_handoff::{
     AlignedUmemSpscRing, UmemDesc, UmemHandoffDesc, UmemSpscRing, UMEM_FLAG_PROXY_HANDOFF,
     UMEM_FLAG_TUNNEL, UMEM_HANDOFF_ACTION_KERNEL, UMEM_HANDOFF_ACTION_PROXY,
     UMEM_HANDOFF_ACTION_TAKEOVER,
 };
-
-/// Default HTTPS-masqueraded BlindVPN UDP port (`443`).
-pub const BYPASS_UDP_PORT_HTTPS: u16 = 443;
-
-/// Default secondary BlindVPN UDP port (`51820`).
-pub const BYPASS_UDP_PORT_WG: u16 = 51820;
-
-/// Canonical WebSocket relay upgrade path bypassed into `BLIND_UMEM0`.
-pub const BYPASS_WSS_RELAY_PATH: &str = "/vpn/api/relay";
-
-/// Default compile-time UMEM slot reserved for `BVPN0001` UDP datagrams.
-pub const BYPASS_SLOT_BVPN_UDP: u32 = 0;
-
-/// Default compile-time UMEM slot reserved for `/vpn/api/relay` WSS streams.
-pub const BYPASS_SLOT_BVPN_WSS: u32 = 1;
 
 /// L3/L4 protocol family tag used by [`PacketMeta`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +94,7 @@ pub struct PacketMeta<'a> {
     pub len: u16,
     /// Precomputed RSS / flow hash.
     pub flow_hash: u32,
-    /// Optional `BVPN0001` session identifier (`0` if unassociated).
+    /// Optional protocol session identifier (`0` if unassociated).
     pub session_id: u64,
     /// Monotonic packet timestamp in nanoseconds.
     pub ts_ns: u64,
@@ -252,6 +234,14 @@ pub trait StackBypassHook: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaticBypassChain<A: StackBypassHook, B: StackBypassHook>(pub A, pub B);
 
+impl<A: StackBypassHook, B: StackBypassHook> StaticBypassChain<A, B> {
+    /// Constructs a static bypass chain evaluating `first` before `second`.
+    #[inline(always)]
+    pub const fn new(first: A, second: B) -> Self {
+        Self(first, second)
+    }
+}
+
 impl<A: StackBypassHook, B: StackBypassHook> StackBypassHook for StaticBypassChain<A, B> {
     #[inline(always)]
     fn hook_name(&self) -> &'static str {
@@ -293,19 +283,24 @@ impl StackBypassHook for KernelSafetyBypassHook {
     }
 }
 
-/// Returns `true` when `payload` is at least [`BVPN_MIN_UDP_PAYLOAD_BYTES`] bytes
-/// and starts with the 8-byte `"BVPN0001"` wire magic.
-#[inline(always)]
-pub fn is_bvpn0001_magic(payload: &[u8]) -> bool {
-    payload.len() >= BVPN_MIN_UDP_PAYLOAD_BYTES
-        && payload[0] == BVPN_MAGIC[0]
-        && payload[1] == BVPN_MAGIC[1]
-        && payload[2] == BVPN_MAGIC[2]
-        && payload[3] == BVPN_MAGIC[3]
-        && payload[4] == BVPN_MAGIC[4]
-        && payload[5] == BVPN_MAGIC[5]
-        && payload[6] == BVPN_MAGIC[6]
-        && payload[7] == BVPN_MAGIC[7]
+/// Monoid identity bypass hook that routes all packets to normal proxy processing.
+///
+/// Satisfies `StaticBypassChain(PassThroughBypassHook, H) == H` and
+/// `StaticBypassChain(H, PassThroughBypassHook) == H` (proved in
+/// `agda/ZeroProxyComposableLayers.agda`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassThroughBypassHook;
+
+impl StackBypassHook for PassThroughBypassHook {
+    #[inline(always)]
+    fn hook_name(&self) -> &'static str {
+        "pass_through"
+    }
+
+    #[inline(always)]
+    fn classify(&self, _meta: &PacketMeta<'_>) -> BypassAction {
+        BypassAction::PassToProxy
+    }
 }
 
 /// Matches an HTTP request target against `expected_prefix` (stripping `?query`)
@@ -325,39 +320,41 @@ pub fn matches_relay_path(raw_path: &str, expected_prefix: &str) -> bool {
     }
 }
 
-/// Specialized compile-time bypass hook for BlindVPN's `BVPN0001` UDP data plane
-/// (`udp/443`, `udp/51820`) and `/vpn/api/relay` WebSocket upgrade path.
+/// Generic compile-time composable UMEM bypass hook parameterized by an arbitrary
+/// UDP magic prefix ([`UdpMagicFilterSpec`]), destination port pair, and optional
+/// WebSocket upgrade path prefix.
+///
+/// External protocol crates construct this layer (or implement [`StackBypassHook`]
+/// directly) and compose it behind [`KernelSafetyBypassHook`] via [`StaticBypassChain`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlindVpnUmemStack {
-    /// UDP destination ports eligible for `BVPN0001` UMEM takeover.
+pub struct MagicPrefixUmemHook {
+    /// Static human-readable layer identifier.
+    pub name: &'static str,
+    /// Required 8-byte UDP payload prefix and minimum length.
+    pub udp_filter: UdpMagicFilterSpec,
+    /// UDP destination ports eligible for UMEM takeover.
     pub udp_ports: [u16; 2],
-    /// WebSocket upgrade path claimed into UMEM.
-    pub wss_path: &'static str,
+    /// Optional WebSocket upgrade path claimed into UMEM.
+    pub wss_path: Option<&'static str>,
     /// UMEM slot index assigned to matched UDP datagrams.
     pub udp_slot: u32,
-    /// UMEM slot index assigned to matched WSS relay upgrades.
+    /// UMEM slot index assigned to matched WebSocket relay upgrades.
     pub wss_slot: u32,
 }
 
-impl BlindVpnUmemStack {
-    /// Constructs the default BlindVPN UMEM bypass hook (`udp/[443, 51820]` + `/vpn/api/relay`).
-    pub const fn new() -> Self {
-        Self {
-            udp_ports: [BYPASS_UDP_PORT_HTTPS, BYPASS_UDP_PORT_WG],
-            wss_path: BYPASS_WSS_RELAY_PATH,
-            udp_slot: BYPASS_SLOT_BVPN_UDP,
-            wss_slot: BYPASS_SLOT_BVPN_WSS,
-        }
-    }
-
-    /// Constructs a custom-configured BlindVPN UMEM bypass hook.
-    pub const fn with_config(
+impl MagicPrefixUmemHook {
+    /// Constructs a generic protocol-parameterized UMEM bypass hook.
+    pub const fn new(
+        name: &'static str,
+        udp_filter: UdpMagicFilterSpec,
         udp_ports: [u16; 2],
-        wss_path: &'static str,
+        wss_path: Option<&'static str>,
         udp_slot: u32,
         wss_slot: u32,
     ) -> Self {
         Self {
+            name,
+            udp_filter,
             udp_ports,
             wss_path,
             udp_slot,
@@ -366,16 +363,10 @@ impl BlindVpnUmemStack {
     }
 }
 
-impl Default for BlindVpnUmemStack {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StackBypassHook for BlindVpnUmemStack {
+impl StackBypassHook for MagicPrefixUmemHook {
     #[inline(always)]
     fn hook_name(&self) -> &'static str {
-        "blindvpn_umem_stack"
+        self.name
     }
 
     #[inline(always)]
@@ -392,8 +383,8 @@ impl StackBypassHook for BlindVpnUmemStack {
                     return BypassAction::PassToKernel;
                 }
                 if meta.is_websocket_upgrade {
-                    if let Some(path) = meta.http_path {
-                        if matches_relay_path(path, self.wss_path) {
+                    if let (Some(expected), Some(path)) = (self.wss_path, meta.http_path) {
+                        if matches_relay_path(path, expected) {
                             return BypassAction::TakeOverUmem(self.wss_slot);
                         }
                     }
@@ -403,7 +394,7 @@ impl StackBypassHook for BlindVpnUmemStack {
             PacketProto::Udp => {
                 let port_match =
                     meta.dst_port == self.udp_ports[0] || meta.dst_port == self.udp_ports[1];
-                if port_match && is_bvpn0001_magic(meta.payload) {
+                if port_match && self.udp_filter.matches_payload(meta.payload) {
                     BypassAction::TakeOverUmem(self.udp_slot)
                 } else {
                     BypassAction::PassToProxy
@@ -414,14 +405,14 @@ impl StackBypassHook for BlindVpnUmemStack {
     }
 }
 
-/// Default compile-time linked bypass hook chain: kernel safety guard followed by
-/// [`BlindVpnUmemStack`].
-pub type BlindVpnBypassHook = StaticBypassChain<KernelSafetyBypassHook, BlindVpnUmemStack>;
+/// Default compile-time linked bypass hook chain for `zero-proxy`: kernel safety
+/// guard followed by the neutral [`PassThroughBypassHook`] identity layer.
+pub type DefaultBypassHook = StaticBypassChain<KernelSafetyBypassHook, PassThroughBypassHook>;
 
-/// Returns the default compile-time linked bypass chain for `zero-proxy`.
+/// Returns the default application-agnostic compile-time bypass chain for `zero-proxy`.
 #[inline(always)]
-pub const fn default_bypass_hook() -> BlindVpnBypassHook {
-    StaticBypassChain(KernelSafetyBypassHook, BlindVpnUmemStack::new())
+pub const fn default_bypass_hook() -> DefaultBypassHook {
+    StaticBypassChain(KernelSafetyBypassHook, PassThroughBypassHook)
 }
 
 /// Point-in-time snapshot of [`BypassDispatchTable`] counters.
@@ -545,47 +536,76 @@ impl<H: StackBypassHook + Default> Default for BypassDispatchTable<H> {
 #[cfg(test)]
 mod tests {
     use super::{
-        default_bypass_hook, BlindVpnBypassHook, BlindVpnUmemStack, BypassAction,
-        BypassDispatchTable, KernelSafetyBypassHook, PacketMeta, StackBypassHook,
-        StaticBypassChain, BYPASS_SLOT_BVPN_UDP, BYPASS_SLOT_BVPN_WSS,
+        default_bypass_hook, BypassAction, BypassDispatchTable, DefaultBypassHook,
+        KernelSafetyBypassHook, MagicPrefixUmemHook, PacketMeta, PassThroughBypassHook,
+        StackBypassHook, StaticBypassChain,
     };
+    use crate::bpf_filter::UdpMagicFilterSpec;
     use crate::umem_handoff::{AlignedUmemSpscRing, UMEM_HANDOFF_ACTION_TAKEOVER};
 
     #[test]
-    fn static_bypass_chain_routes_bvpn_and_wss_and_passes_control_plane() {
-        let table: BypassDispatchTable<BlindVpnBypassHook> =
+    fn default_bypass_hook_is_application_agnostic_and_preserves_kernel_safety() {
+        let table: BypassDispatchTable<DefaultBypassHook> =
             BypassDispatchTable::new(default_bypass_hook());
+
+        assert_eq!(
+            table.classify(&PacketMeta::udp(443, b"ANY_PROTO_01")),
+            BypassAction::PassToProxy
+        );
+        assert_eq!(
+            table.classify(&PacketMeta::http(443, "/api/stream", true)),
+            BypassAction::PassToProxy
+        );
+        assert_eq!(
+            table.classify(&PacketMeta::tcp(22, b"SSH-2.0-OpenSSH")),
+            BypassAction::PassToKernel
+        );
+        assert_eq!(
+            table.classify(&PacketMeta::tcp(80, b"GET /.well-known/acme-challenge/x")),
+            BypassAction::PassToKernel
+        );
+    }
+
+    #[test]
+    fn composable_magic_prefix_layer_routes_custom_protocol_and_preserves_safety() {
+        let proto_hook = MagicPrefixUmemHook::new(
+            "custom_proto",
+            UdpMagicFilterSpec::new(*b"DEMO0001", 10),
+            [443, 51820],
+            Some("/ws/tunnel"),
+            0,
+            1,
+        );
+        let chain = StaticBypassChain(KernelSafetyBypassHook, proto_hook);
+        let table = BypassDispatchTable::new(chain);
         let ring = AlignedUmemSpscRing::with_capacity(8).expect("ring");
 
-        let bvpn_udp_443 = PacketMeta::udp(443, b"BVPN0001\x01\x00payload")
+        let proto_udp_443 = PacketMeta::udp(443, b"DEMO0001\x01\x00payload")
             .with_umem_frame(3, 42, 17, 0xCAFE_BABE, 77, 1234);
-        let bvpn_udp_51820 = PacketMeta::udp(51820, b"BVPN0001\x10\x00init");
+        let proto_udp_51820 = PacketMeta::udp(51820, b"DEMO0001\x10\x00init");
         let https_tcp_443 = PacketMeta::http(443, "/index.html", false);
-        let wss_relay = PacketMeta::http(443, "/vpn/api/relay?token=abc", true)
+        let wss_relay = PacketMeta::http(443, "/ws/tunnel?token=abc", true)
             .with_umem_frame(4, 0, 0, 0x1122_3344, 88, 5678);
         let ssh_tcp_22 = PacketMeta::tcp(22, b"SSH-2.0-OpenSSH");
-        let acme_tcp_80 = PacketMeta::tcp(80, b"GET /.well-known/acme-challenge/x");
-        let junk_udp_443 = PacketMeta::udp(443, b"QUIC_PROBE_1234");
+        let other_udp_443 = PacketMeta::udp(443, b"OTHER_PROTO_123");
 
-        let act_udp = table.dispatch_to_ring(&bvpn_udp_443, &ring);
-        assert_eq!(act_udp, BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_UDP));
+        let act_udp = table.dispatch_to_ring(&proto_udp_443, &ring);
+        assert_eq!(act_udp, BypassAction::TakeOverUmem(0));
         assert_eq!(
-            table.classify(&bvpn_udp_51820),
-            BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_UDP)
+            table.classify(&proto_udp_51820),
+            BypassAction::TakeOverUmem(0)
         );
         assert_eq!(table.classify(&https_tcp_443), BypassAction::PassToProxy);
-        assert_eq!(table.classify(&junk_udp_443), BypassAction::PassToProxy);
+        assert_eq!(table.classify(&other_udp_443), BypassAction::PassToProxy);
         assert_eq!(table.classify(&ssh_tcp_22), BypassAction::PassToKernel);
-        assert_eq!(table.classify(&acme_tcp_80), BypassAction::PassToKernel);
         assert_eq!(
             table.dispatch_to_ring(&wss_relay, &ring),
-            BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_WSS)
+            BypassAction::TakeOverUmem(1)
         );
 
-        // Counterfactual assertions: VPN UDP/443 differs from HTTPS TCP/443, SSH TCP/22, and junk UDP/443.
         assert_ne!(act_udp, table.classify(&https_tcp_443));
         assert_ne!(act_udp, table.classify(&ssh_tcp_22));
-        assert_ne!(act_udp, table.classify(&junk_udp_443));
+        assert_ne!(act_udp, table.classify(&other_udp_443));
 
         let d0 = ring.try_pop().expect("udp desc");
         assert_eq!(d0.frame_id, 3);
@@ -593,7 +613,7 @@ mod tests {
         assert_eq!(d0.action_tag, UMEM_HANDOFF_ACTION_TAKEOVER);
         let d1 = ring.try_pop().expect("wss desc");
         assert_eq!(d1.frame_id, 4);
-        assert_eq!(d1.route_slot, BYPASS_SLOT_BVPN_WSS as u16);
+        assert_eq!(d1.route_slot, 1);
 
         let snap = table.snapshot();
         assert_eq!(snap.ring_enqueued, 2);
@@ -617,7 +637,7 @@ mod tests {
         }
         let chain = StaticBypassChain(
             KernelSafetyBypassHook,
-            StaticBypassChain(CustomSlotHook, BlindVpnUmemStack::new()),
+            StaticBypassChain(CustomSlotHook, PassThroughBypassHook),
         );
         assert_eq!(
             chain.classify(&PacketMeta::udp(9999, b"any")),

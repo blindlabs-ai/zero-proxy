@@ -9,7 +9,8 @@ Zero-dependency, zero-spill, fixed-buffer `HTTP/1.1` + `TLS 1.3` + `ACME v2` rev
 | **Zero-Spill Safety Model** | `#[forbid(unsafe_code)]` across all non-FFI modules; fixed `64 KiB` header buffers; `Copy` `ProxyError`; register-only DAG eBPF; Nightly Miri clean |
 | **L7 Load Balancer & Shield** | `P2C` Peak-EWMA, `RoundRobin`, `IpHash`, 3-strike circuit breaker + single-token half-open recovery, per-route bulkheads, split phase timeouts, `route_defer_first_byte`, SSE flush, WebSocket `101` splice |
 | **Multi-Tenant Cell Scaling** | Sorted `include_dir` drop-ins with atomic `SIGHUP` rollback, isolated per-host `host_rps`, `PROXY protocol v2` + `trusted_proxies`, loopback `admin_listen` (`/healthz`, `/readyz`, `/metrics`) |
-| **TLS, PQ & XDP Surface** | OpenSSL 3.x TLS 1.2+/1.3, SNI hot-swap, RFC 8555 ACME v2, hybrid Ed25519 + ML-DSA-87 RFC 8446 binding, pure-Rust XDP/eBPF compiler/verifier/VM |
+| **TLS, PQ & XDP Surface** | OpenSSL 3.x TLS 1.2+/1.3, SNI hot-swap, RFC 8555 ACME v2, hybrid Ed25519 + ML-DSA-87 RFC 8446 binding, pure-Rust XDP/eBPF + cBPF + `SO_REUSEPORT` compiler/verifier/VM |
+| **Composable Layer Architecture** | Zero-cost static monomorphization (`ProxyServer<H, C>`, `StackBypassHook`, `StaticBypassChain`, `UdpDatagramClassifier`, `UdpMagicFilterSpec`) verified in `--cubical --safe` Agda (`agda/ZeroProxyComposableLayers.agda`) |
 | **License** | Apache License, Version 2.0 ([LICENSE](LICENSE) & [NOTICE](NOTICE)) |
 
 ---
@@ -79,7 +80,7 @@ Routes configured via `route` (prefix-stripping) or `route_preserve` (path-prese
 - **Post-TLS `429 Retry-After`:**
   - On TLS listeners, per-IP rate limiting executes after completing the TLS handshake so throttled clients receive a lawful `429 Too Many Requests` response carrying `Retry-After` and `Strict-Transport-Security` instead of an uninformative pre-TLS connection reset.
 - **Fast ACME Renewal Backoff:**
-  - When ACME certificate issuance or renewal encounters a transient error, the `bp-acme` loop retries on a `[60, 300, 900, 3600]` second schedule (`1m -> 5m -> 15m -> 1h`) instead of waiting the full `acme_check_interval_secs` (`43200` s / `12h`).
+  - When ACME certificate issuance or renewal encounters a transient error, the `zp-acme` loop retries on a `[60, 300, 900, 3600]` second schedule (`1m -> 5m -> 15m -> 1h`) instead of waiting the full `acme_check_interval_secs` (`43200` s / `12h`).
 - **Loopback Admin Control Plane (`admin_listen` / `--admin-listen`):**
   - Strictly validates a loopback bind address (`127.0.0.1` or `::1`, failing closed otherwise) and serves unauthenticated `GET`/`HEAD` diagnostics locally:
     - `/healthz`: `200 OK` (`{"status":"ok"}`) or `503 Service Unavailable` (`{"status":"shutting_down"}`) during drain.
@@ -199,6 +200,19 @@ let ebpf_action = execute_bpf_program(&prog, frame).expect("vm execution");
 assert_eq!(rust_verdict.action.as_u32(), ebpf_action);
 ```
 
+### 4. Library Extensions and Agda Specification (`agda/ZeroProxyComposableLayers.agda`)
+
+`zero-proxy` ships with no hardcoded application routes. Other Rust crates can depend on `zero-proxy` and plug in custom packet hooks, UDP classifiers, and HTTP header names through standard traits:
+
+- **Bypass hooks (`src/bypass_hooks.rs`):** Implement `StackBypassHook` or configure `MagicPrefixUmemHook`, then bind with `ProxyServer::bind_with_safe_layers(cfg, app_hook, udp_classifier)`.
+- **UDP classifiers and packet filters (`src/udp_lb.rs`, `src/bpf_filter.rs`):** Implement `UdpDatagramClassifier` or use `FramedMagicUdpClassifier` to match an 8-byte header prefix and session offset for `UdpRelay<C>`.
+- **Traffic shaper config (`src/oblivious_shaper.rs`):** Configure `--oblivious-shaper-path`, `--oblivious-pad-header`, and `--oblivious-cover-header` from CLI flags or config files.
+- **Agda interface checks (`agda/ZeroProxyComposableLayers.agda`):** Checked with `--cubical --safe --guardedness` and zero axioms to verify hook ordering, kernel safety precedence, and matching filter rules.
+
+```bash
+agda -i agda agda/ZeroProxyComposableLayers.agda
+```
+
 ---
 
 ## Repository Layout
@@ -206,22 +220,32 @@ assert_eq!(rust_verdict.action.as_u32(), ebpf_action);
 ```text
 Cargo.toml                          # Zero-dependency Rust crate manifest (Apache-2.0, LTO release profile)
 Cargo.lock                          # Deterministic lockfile (0 external crates)
+agda/ZeroProxyComposableLayers.agda # Constructive --cubical --safe proof of composable layer laws
 configs/example.conf                # General-purpose INI configuration template (HTTP + optional TLS/ACME)
 configs/multitenant.conf            # Production multi-tenant shared-cell + dedicated-silo template
 examples/reverse_proxy.rs           # Runnable zero-dep HTTP reverse proxy + RFC 9669 eBPF filter demo
 src/main.rs                         # CLI entrypoint and daemon lifecycle wiring
 src/lib.rs                          # Crate module root (#[forbid(unsafe_code)] on all non-FFI modules)
+src/bpf_filter.rs                   # Parametric cBPF (SO_ATTACH_FILTER), XDP & SK_REUSEPORT bytecode emitter
+src/bypass_hooks.rs                 # Static monomorphized StackBypassHook, StaticBypassChain & MagicPrefixUmemHook
 src/config.rs                       # INI config, include_dir loader, host_rps & CLI validator
 src/error.rs                        # Zero-allocation Copy ProxyError & Retry-After HTTP mapping
 src/http.rs                         # Fixed-64 KiB smuggling-resistant HTTP/1.1 parser & response writer
 src/lb.rs                           # P2C Peak-EWMA, RoundRobin, IpHash, circuit breaker, health probes & RouteBulkhead
-src/proxy.rs                        # Listener loops, first-byte shield, SSE/WS splice, StaticDigestCache, SIGHUP/admin
+src/oblivious_shaper.rs             # Parametric L4 oblivious edge traffic shaper (constant/Poisson ticks & padding)
+src/proxy.rs                        # Composable ProxyServer<H, C>, first-byte shield, SSE/WS splice, SIGHUP/admin
 src/ratelimit.rs                    # 4-way exact-key RateLimiter, IpConnLimiter, CIDR trust & PROXY protocol v2 parser
 src/tls.rs                          # OpenSSL 3.x TLS 1.2+/1.3, SNI hot-swap store, and Miri FFI stubs
+src/udp_lb.rs                       # Generic NAT-table UdpRelay<C: UdpDatagramClassifier> & FramedMagicUdpClassifier
+src/umem_handoff.rs                 # Zero-copy UMEM SPSC descriptor ring & fair-share CPU handoff ABI
 src/acme.rs                         # Pure-Rust RFC 8555 ACME v2 HTTP-01 client & ES256 JWS state machine
 src/blindbind/                      # Hybrid Ed25519 + ML-DSA-87 RFC 8446 TLS 1.3 exporter channel binding
 src/xdp/                            # Pure-Rust XDP/eBPF packet filter + 64-bit eBPF ISA compiler, verifier & VM
 specs/zero_proxy.ntf1               # Formal function-level safety specification
+tests/bpf_filter_laws.rs            # Parametric cBPF, XDP, SK_REUSEPORT & cross-protocol knockout tests
+tests/bypass_hooks_e2e_test.rs      # Monoid identity, kernel safety dominance, disjoint commutativity & UMEM tests
+tests/udp_lb_laws.rs                # Composable UdpRelay<C> NAT, roaming, burst & cBPF coherence tests
+tests/oblivious_shaper_e2e.rs       # Parametric oblivious traffic shaping, padding & cover-cap tests
 tests/proxy_e2e.rs                  # End-to-end HTTP routing, smuggling rejection, and rate-limit tests
 tests/lb_resilience_e2e.rs          # 10-scenario live chaos E2E suite (LB, circuit breaker, bulkheads, shields, admin)
 tests/multitenant_e2e.rs            # Multi-tenant include_dir rollback, host_rps isolation & health_check_header E2E

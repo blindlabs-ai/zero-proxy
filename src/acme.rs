@@ -1654,7 +1654,7 @@ mod tests {
 
     #[test]
     fn new_order_profile_and_p384_jwk_thumbprint_laws() {
-        let domains = vec!["blindlabs.ai".to_owned(), "api.blindlabs.ai".to_owned()];
+        let domains = vec!["example.com".to_owned(), "api.example.com".to_owned()];
         let without_prof = build_new_order_payload(&domains, None);
         let with_mtc = build_new_order_payload(&domains, Some("mtc"));
         let with_short = build_new_order_payload(&domains, Some("shortlived"));

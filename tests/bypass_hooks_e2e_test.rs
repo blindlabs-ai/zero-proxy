@@ -1,13 +1,13 @@
 use core::mem::{align_of, size_of};
 
-use zero_proxy::bypass_hooks::{
-    default_bypass_hook, BlindVpnBypassHook, BlindVpnUmemStack, BypassAction, BypassDispatchTable,
-    KernelSafetyBypassHook, PacketMeta, PacketProto, StackBypassHook, StaticBypassChain,
-    BYPASS_SLOT_BVPN_UDP, BYPASS_SLOT_BVPN_WSS,
+use zero_proxy::bpf_filter::{
+    build_udp_magic_xdp_prog, eval_xdp_prog_frame, verify_ebpf_bounds,
+    xdp_prog_preserves_control_plane, UdpMagicFilterSpec, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES,
 };
-use zero_proxy::ebpf_bvpn::{
-    build_bvpn_xdp_prog, eval_xdp_prog_frame, verify_ebpf_bounds,
-    xdp_prog_preserves_control_plane, BVPN_MAGIC,
+use zero_proxy::bypass_hooks::{
+    default_bypass_hook, BypassAction, BypassDispatchTable, DefaultBypassHook,
+    KernelSafetyBypassHook, MagicPrefixUmemHook, PacketMeta, PacketProto, PassThroughBypassHook,
+    StackBypassHook, StaticBypassChain,
 };
 use zero_proxy::umem_handoff::{
     AlignedUmemSpscRing, UmemDesc, UmemHandoffDesc, UmemRingHeader, UMEM_FLAG_PROXY_HANDOFF,
@@ -88,17 +88,19 @@ fn umem_handoff_abi_layout_and_ring_wraparound_exact() {
     assert_eq!(ring.len(), 0);
 
     for seq in 0u32..10 {
-        let mut desc = UmemHandoffDesc::default();
-        desc.frame_id = seq + 100;
-        desc.offset = 14;
-        desc.len = 128 + (seq as u16);
-        desc.flags = UMEM_FLAG_TUNNEL | UMEM_FLAG_VNET_HDR;
-        desc.flow_hash = 0x9E37_79B9u32.wrapping_mul(seq + 1);
-        desc.ts_ns = 1_000_000 + u64::from(seq);
-        desc.session_id = 0xABCD_0000 + u64::from(seq);
-        desc.proto_port = (17 << 16) | 443;
-        desc.route_slot = 0;
-        desc.action_tag = UMEM_HANDOFF_ACTION_TAKEOVER;
+        let desc = UmemHandoffDesc {
+            frame_id: seq + 100,
+            offset: 14,
+            len: 128 + (seq as u16),
+            flags: UMEM_FLAG_TUNNEL | UMEM_FLAG_VNET_HDR,
+            flow_hash: 0x9E37_79B9u32.wrapping_mul(seq + 1),
+            ts_ns: 1_000_000 + u64::from(seq),
+            session_id: 0xABCD_0000 + u64::from(seq),
+            proto_port: (17 << 16) | 443,
+            route_slot: 0,
+            action_tag: UMEM_HANDOFF_ACTION_TAKEOVER,
+            ..Default::default()
+        };
 
         assert!(desc.fits_frame(2048));
         assert!(ring.try_push(desc));
@@ -109,8 +111,10 @@ fn umem_handoff_abi_layout_and_ring_wraparound_exact() {
     }
 
     for slot in 0..4u32 {
-        let mut desc = UmemHandoffDesc::default();
-        desc.frame_id = slot;
+        let desc = UmemHandoffDesc {
+            frame_id: slot,
+            ..Default::default()
+        };
         assert!(ring.try_push(desc));
     }
     assert!(!ring.try_push(UmemHandoffDesc::default()));
@@ -121,22 +125,68 @@ fn umem_handoff_abi_layout_and_ring_wraparound_exact() {
     assert!(ring.is_empty());
 }
 
+const DEMO_MAGIC: [u8; 8] = *b"DEMO0001";
+const DEMO_SLOT_UDP: u32 = 0;
+const DEMO_SLOT_WSS: u32 = 1;
+
+const fn demo_umem_hook() -> MagicPrefixUmemHook {
+    MagicPrefixUmemHook::new(
+        "demo_tunnel_umem",
+        UdpMagicFilterSpec::new(DEMO_MAGIC, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES),
+        [443, 51820],
+        Some("/relay/ws"),
+        DEMO_SLOT_UDP,
+        DEMO_SLOT_WSS,
+    )
+}
+
 #[test]
-fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations() {
-    let table: BypassDispatchTable<BlindVpnBypassHook> =
+fn default_bypass_hook_is_neutral_and_preserves_kernel_safety() {
+    let table: BypassDispatchTable<DefaultBypassHook> =
         BypassDispatchTable::new(default_bypass_hook());
+
+    let demo_udp = PacketMeta::udp(443, b"DEMO0001\x01\x00hello");
+    let demo_wss = PacketMeta::http(443, "/relay/ws?pop=iad", true);
+    let ssh_pkt = PacketMeta::tcp(22, b"SSH-2.0-OpenSSH_9.9");
+    let acme_pkt = PacketMeta::tcp(80, b"GET /.well-known/acme-challenge/tok HTTP/1.1\r\n");
+    let icmp_pkt = PacketMeta::icmp();
+    let arp_pkt = PacketMeta::arp();
+
+    // Neutrality: default zero-proxy never claims app-specific UDP or WSS packets.
+    assert_eq!(table.classify(&demo_udp), BypassAction::PassToProxy);
+    assert_eq!(table.classify(&demo_wss), BypassAction::PassToProxy);
+    assert_eq!(table.classify(&ssh_pkt), BypassAction::PassToKernel);
+    assert_eq!(table.classify(&acme_pkt), BypassAction::PassToKernel);
+    assert_eq!(table.classify(&icmp_pkt), BypassAction::PassToKernel);
+    assert_eq!(table.classify(&arp_pkt), BypassAction::PassToKernel);
+
+    // Monoid identity law: StaticBypassChain(PassThrough, H) == H == StaticBypassChain(H, PassThrough).
+    let app = demo_umem_hook();
+    let left_id = StaticBypassChain::new(PassThroughBypassHook, app);
+    let right_id = StaticBypassChain::new(app, PassThroughBypassHook);
+    assert_eq!(left_id.classify(&demo_udp), app.classify(&demo_udp));
+    assert_eq!(right_id.classify(&demo_udp), app.classify(&demo_udp));
+    assert_ne!(table.classify(&demo_udp), app.classify(&demo_udp));
+}
+
+#[test]
+fn static_bypass_chain_routes_composed_magic_layer_and_rejects_counterfactual_mutations() {
+    let table = BypassDispatchTable::new(StaticBypassChain::new(
+        KernelSafetyBypassHook,
+        demo_umem_hook(),
+    ));
     let ring = AlignedUmemSpscRing::with_capacity(4).expect("ring capacity 4");
 
-    let mut bvpn_payload = Vec::with_capacity(24);
-    bvpn_payload.extend_from_slice(&BVPN_MAGIC);
-    bvpn_payload.extend_from_slice(&[0x01, 0x00, 0x2A, 0x00]);
-    bvpn_payload.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let mut demo_payload = Vec::with_capacity(24);
+    demo_payload.extend_from_slice(&DEMO_MAGIC);
+    demo_payload.extend_from_slice(&[0x01, 0x00, 0x2A, 0x00]);
+    demo_payload.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
 
-    let vpn_udp_443 = PacketMeta::udp(443, &bvpn_payload)
-        .with_umem_frame(7, 42, bvpn_payload.len() as u16, 0xDEAD_BEEF, 9001, 42_000);
-    let vpn_udp_51820 = PacketMeta::udp(51820, &bvpn_payload)
-        .with_umem_frame(8, 42, bvpn_payload.len() as u16, 0xCAFE_BABE, 9002, 43_000);
-    let wss_relay = PacketMeta::http(443, "/vpn/api/relay?pop=iad", true)
+    let tunnel_udp_443 = PacketMeta::udp(443, &demo_payload)
+        .with_umem_frame(7, 42, demo_payload.len() as u16, 0xDEAD_BEEF, 9001, 42_000);
+    let tunnel_udp_51820 = PacketMeta::udp(51820, &demo_payload)
+        .with_umem_frame(8, 42, demo_payload.len() as u16, 0xCAFE_BABE, 9002, 43_000);
+    let wss_relay = PacketMeta::http(443, "/relay/ws?pop=iad", true)
         .with_umem_frame(9, 0, 0, 0x55AA_55AA, 9003, 44_000);
 
     let ssh_tcp_22 = PacketMeta::tcp(22, b"SSH-2.0-OpenSSH_9.9");
@@ -146,8 +196,8 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     let icmpv6_pkt = PacketMeta::icmpv6();
     let arp_pkt = PacketMeta::arp();
 
-    let act_vpn_443 = table.dispatch_to_ring(&vpn_udp_443, &ring);
-    let act_vpn_51820 = table.dispatch_to_ring(&vpn_udp_51820, &ring);
+    let act_udp_443 = table.dispatch_to_ring(&tunnel_udp_443, &ring);
+    let act_udp_51820 = table.dispatch_to_ring(&tunnel_udp_51820, &ring);
     let act_wss = table.dispatch_to_ring(&wss_relay, &ring);
     let act_ssh = table.classify(&ssh_tcp_22);
     let act_acme = table.classify(&acme_tcp_80);
@@ -156,9 +206,9 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     let act_icmpv6 = table.classify(&icmpv6_pkt);
     let act_arp = table.classify(&arp_pkt);
 
-    assert_eq!(act_vpn_443, BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_UDP));
-    assert_eq!(act_vpn_51820, BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_UDP));
-    assert_eq!(act_wss, BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_WSS));
+    assert_eq!(act_udp_443, BypassAction::TakeOverUmem(DEMO_SLOT_UDP));
+    assert_eq!(act_udp_51820, BypassAction::TakeOverUmem(DEMO_SLOT_UDP));
+    assert_eq!(act_wss, BypassAction::TakeOverUmem(DEMO_SLOT_WSS));
     assert_eq!(act_ssh, BypassAction::PassToKernel);
     assert_eq!(act_acme, BypassAction::PassToKernel);
     assert_eq!(act_icmp, BypassAction::PassToKernel);
@@ -166,25 +216,25 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     assert_eq!(act_arp, BypassAction::PassToKernel);
     assert_eq!(act_https, BypassAction::PassToProxy);
 
-    assert_eq!(act_vpn_443.action_tag(), UMEM_HANDOFF_ACTION_TAKEOVER);
+    assert_eq!(act_udp_443.action_tag(), UMEM_HANDOFF_ACTION_TAKEOVER);
     assert_eq!(act_https.action_tag(), UMEM_HANDOFF_ACTION_PROXY);
     assert_eq!(act_ssh.action_tag(), UMEM_HANDOFF_ACTION_KERNEL);
 
     // Counterfactual knockouts: mutating magic, UDP port, L4 protocol, or WS flag MUST flip routing.
-    let mut bad_magic = bvpn_payload.clone();
+    let mut bad_magic = demo_payload.clone();
     bad_magic[7] = b'2';
     let mut_magic = table.classify(&PacketMeta::udp(443, &bad_magic));
-    let mut_port = table.classify(&PacketMeta::udp(444, &bvpn_payload));
-    let mut_proto = table.classify(&PacketMeta::tcp(443, &bvpn_payload));
-    let mut_ws_flag = table.classify(&PacketMeta::http(443, "/vpn/api/relay?pop=iad", false));
-    let mut_ws_path = table.classify(&PacketMeta::http(443, "/vpn/api/other", true));
+    let mut_port = table.classify(&PacketMeta::udp(444, &demo_payload));
+    let mut_proto = table.classify(&PacketMeta::tcp(443, &demo_payload));
+    let mut_ws_flag = table.classify(&PacketMeta::http(443, "/relay/ws?pop=iad", false));
+    let mut_ws_path = table.classify(&PacketMeta::http(443, "/relay/other", true));
 
-    assert_ne!(act_vpn_443, act_ssh);
-    assert_ne!(act_vpn_443, act_acme);
-    assert_ne!(act_vpn_443, act_https);
-    assert_ne!(act_vpn_443, mut_magic);
-    assert_ne!(act_vpn_443, mut_port);
-    assert_ne!(act_vpn_443, mut_proto);
+    assert_ne!(act_udp_443, act_ssh);
+    assert_ne!(act_udp_443, act_acme);
+    assert_ne!(act_udp_443, act_https);
+    assert_ne!(act_udp_443, mut_magic);
+    assert_ne!(act_udp_443, mut_port);
+    assert_ne!(act_udp_443, mut_proto);
     assert_ne!(act_wss, mut_ws_flag);
     assert_ne!(act_wss, mut_ws_path);
     assert_eq!(mut_magic, BypassAction::PassToProxy);
@@ -194,33 +244,33 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     assert_eq!(mut_ws_path, BypassAction::PassToProxy);
 
     // Inspect exact 64B UmemHandoffDesc pushed into AlignedUmemSpscRing.
-    let d0 = ring.try_pop().expect("vpn udp 443 desc");
+    let d0 = ring.try_pop().expect("udp 443 desc");
     assert_eq!(d0.frame_id, 7);
     assert_eq!(d0.offset, 42);
-    assert_eq!(d0.len, bvpn_payload.len() as u16);
+    assert_eq!(d0.len, demo_payload.len() as u16);
     assert_eq!(d0.flags, UMEM_FLAG_TUNNEL);
     assert_eq!(d0.flow_hash, 0xDEAD_BEEF);
     assert_eq!(d0.session_id, 9001);
     assert_eq!(d0.ts_ns, 42_000);
     assert_eq!(d0.proto_port, (17 << 16) | 443);
-    assert_eq!(d0.route_slot, BYPASS_SLOT_BVPN_UDP as u16);
+    assert_eq!(d0.route_slot, DEMO_SLOT_UDP as u16);
     assert_eq!(d0.action_tag, UMEM_HANDOFF_ACTION_TAKEOVER);
 
-    let d1 = ring.try_pop().expect("vpn udp 51820 desc");
+    let d1 = ring.try_pop().expect("udp 51820 desc");
     assert_eq!(d1.frame_id, 8);
     assert_eq!(d1.proto_port, (17 << 16) | 51820);
 
     let d2 = ring.try_pop().expect("wss desc");
     assert_eq!(d2.frame_id, 9);
     assert_eq!(d2.flags, UMEM_FLAG_TUNNEL | UMEM_FLAG_PROXY_HANDOFF);
-    assert_eq!(d2.route_slot, BYPASS_SLOT_BVPN_WSS as u16);
+    assert_eq!(d2.route_slot, DEMO_SLOT_WSS as u16);
 
     // Fill ring of capacity 4 and verify overflow increments ring_dropped without panic.
     for idx in 0..5u32 {
-        let meta = PacketMeta::udp(443, &bvpn_payload).with_umem_frame(idx, 0, 20, idx, 1, 1);
+        let meta = PacketMeta::udp(443, &demo_payload).with_umem_frame(idx, 0, 20, idx, 1, 1);
         assert_eq!(
             table.dispatch_to_ring(&meta, &ring),
-            BypassAction::TakeOverUmem(BYPASS_SLOT_BVPN_UDP)
+            BypassAction::TakeOverUmem(DEMO_SLOT_UDP)
         );
     }
     let snap = table.snapshot();
@@ -228,6 +278,7 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     assert_eq!(snap.ring_dropped, 1);
 
     // Custom compile-time StaticBypassChain composition still respects KernelSafetyBypassHook first.
+    #[derive(Clone, Copy)]
     struct TestUdpOverride;
     impl StackBypassHook for TestUdpOverride {
         fn hook_name(&self) -> &'static str {
@@ -245,18 +296,40 @@ fn static_bypass_chain_routes_bvpn_udp443_and_rejects_counterfactual_mutations()
     }
     let guarded = StaticBypassChain(
         KernelSafetyBypassHook,
-        StaticBypassChain(TestUdpOverride, BlindVpnUmemStack::new()),
+        StaticBypassChain(TestUdpOverride, demo_umem_hook()),
     );
     assert_eq!(guarded.classify(&ssh_tcp_22), BypassAction::PassToKernel);
     assert_eq!(
         guarded.classify(&PacketMeta::udp(44300, b"any")),
         BypassAction::TakeOverUmem(5)
     );
+
+    // Disjoint layers commute (matching Agda thm-disjoint-layers-commute);
+    // overlapping layers do not commute (matching Agda knockout-overlapping-non-commutative).
+    let ab = StaticBypassChain::new(TestUdpOverride, demo_umem_hook());
+    let ba = StaticBypassChain::new(demo_umem_hook(), TestUdpOverride);
+    let p_demo = PacketMeta::udp(443, &demo_payload);
+    let p_other = PacketMeta::udp(44300, b"any");
+    assert_eq!(ab.classify(&p_demo), ba.classify(&p_demo));
+    assert_eq!(ab.classify(&p_other), ba.classify(&p_other));
+
+    let alt_same_port = MagicPrefixUmemHook::new(
+        "overlap_demo",
+        UdpMagicFilterSpec::new(DEMO_MAGIC, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES),
+        [443, 51820],
+        None,
+        77,
+        78,
+    );
+    let ov_ab = StaticBypassChain::new(demo_umem_hook(), alt_same_port);
+    let ov_ba = StaticBypassChain::new(alt_same_port, demo_umem_hook());
+    assert_ne!(ov_ab.classify(&p_demo), ov_ba.classify(&p_demo));
 }
 
 #[test]
 fn ebpf_xdp_program_preserves_ssh_and_control_plane_and_drops_spoofed_udp() {
-    let prog = build_bvpn_xdp_prog([443, 51820]);
+    let spec = UdpMagicFilterSpec::new(DEMO_MAGIC, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES);
+    let prog = build_udp_magic_xdp_prog([443, 51820], spec);
     verify_ebpf_bounds(&prog).expect("xdp bounds verify");
     xdp_prog_preserves_control_plane(&prog).expect("control plane preserved");
 
@@ -278,32 +351,32 @@ fn ebpf_xdp_program_preserves_ssh_and_control_plane_and_drops_spoofed_udp() {
     assert_eq!(eval_xdp_prog_frame(&prog, &icmpv6_frame), Ok(XDP_PASS));
     assert_eq!(eval_xdp_prog_frame(&prog, &arp_frame), Ok(XDP_PASS));
 
-    let mut valid_bvpn_payload = Vec::from(BVPN_MAGIC);
-    valid_bvpn_payload.extend_from_slice(&[0x01, 0x00, 0x10, 0x00]);
-    let bvpn_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, &valid_bvpn_payload);
-    let bvpn_udp_51820 = build_eth_ipv4_l4_frame(6, 0, IPPROTO_UDP, 51820, &valid_bvpn_payload);
-    let quic_udp_other_port = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 53, b"DNS_QUERY_1234");
-    let spoof_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, b"NOT_BVPN_JUNK!!");
-    let spoof_udp_51820 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 51820, b"BVPN0002_BAD");
-    let trunc_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, b"BVPN00");
+    let mut valid_demo_payload = Vec::from(DEMO_MAGIC);
+    valid_demo_payload.extend_from_slice(&[0x01, 0x00, 0x10, 0x00]);
+    let demo_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, &valid_demo_payload);
+    let demo_udp_51820 = build_eth_ipv4_l4_frame(6, 0, IPPROTO_UDP, 51820, &valid_demo_payload);
+    let dns_udp_other_port = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 53, b"DNS_QUERY_1234");
+    let spoof_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, b"NOT_DEMO_JUNK!!");
+    let spoof_udp_51820 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 51820, b"DEMO0002_BAD");
+    let trunc_udp_443 = build_eth_ipv4_l4_frame(5, 0, IPPROTO_UDP, 443, b"DEMO00");
 
-    let res_bvpn_443 = eval_xdp_prog_frame(&prog, &bvpn_udp_443);
-    let res_bvpn_51820 = eval_xdp_prog_frame(&prog, &bvpn_udp_51820);
-    let res_dns_53 = eval_xdp_prog_frame(&prog, &quic_udp_other_port);
+    let res_demo_443 = eval_xdp_prog_frame(&prog, &demo_udp_443);
+    let res_demo_51820 = eval_xdp_prog_frame(&prog, &demo_udp_51820);
+    let res_dns_53 = eval_xdp_prog_frame(&prog, &dns_udp_other_port);
     let res_spoof_443 = eval_xdp_prog_frame(&prog, &spoof_udp_443);
     let res_spoof_51820 = eval_xdp_prog_frame(&prog, &spoof_udp_51820);
     let res_trunc_443 = eval_xdp_prog_frame(&prog, &trunc_udp_443);
 
-    assert_eq!(res_bvpn_443, Ok(XDP_PASS));
-    assert_eq!(res_bvpn_51820, Ok(XDP_PASS));
+    assert_eq!(res_demo_443, Ok(XDP_PASS));
+    assert_eq!(res_demo_51820, Ok(XDP_PASS));
     assert_eq!(res_dns_53, Ok(XDP_PASS));
     assert_eq!(res_spoof_443, Ok(XDP_DROP));
     assert_eq!(res_spoof_51820, Ok(XDP_DROP));
     assert_eq!(res_trunc_443, Ok(XDP_DROP));
 
-    // Counterfactual knockouts: SSH & valid BVPN0001 MUST diverge from spoofed/truncated VPN UDP.
+    // Counterfactual knockouts: SSH & valid magic MUST diverge from spoofed/truncated UDP.
     assert_ne!(eval_xdp_prog_frame(&prog, &ssh_frame), res_spoof_443);
-    assert_ne!(res_bvpn_443, res_spoof_443);
-    assert_ne!(res_bvpn_51820, res_spoof_51820);
-    assert_ne!(res_bvpn_443, res_trunc_443);
+    assert_ne!(res_demo_443, res_spoof_443);
+    assert_ne!(res_demo_51820, res_spoof_51820);
+    assert_ne!(res_demo_443, res_trunc_443);
 }

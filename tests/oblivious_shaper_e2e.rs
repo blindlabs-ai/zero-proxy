@@ -136,9 +136,9 @@ fn handle_capture_conn(stream: &mut TcpStream, arrivals: &Mutex<Vec<CapturedArri
             let val = v.trim();
             if kl == "content-length" {
                 content_length = val.parse().unwrap_or(0);
-            } else if kl == "x-blindcore-oblivious-pad" {
+            } else if kl == "x-oblivious-pad" {
                 pad_bytes = val.parse().ok();
-            } else if kl == "x-blindcore-cover" && val == "1" {
+            } else if kl == "x-oblivious-cover" && val == "1" {
                 is_cover = true;
             }
         }
@@ -333,7 +333,11 @@ fn config_validation_fails_closed_on_invalid_shaper_bounds() {
         "--oblivious-queue-cap",
         "12",
         "--oblivious-shaper-path",
-        "/api/v1/blind/opaque/query",
+        "/api/v1/oblivious",
+        "--oblivious-pad-header",
+        "X-Custom-Pad",
+        "--oblivious-cover-header",
+        "X-Custom-Cover",
         "--oblivious-poisson-jitter",
         "false",
     ])
@@ -344,13 +348,16 @@ fn config_validation_fails_closed_on_invalid_shaper_bounds() {
     assert_eq!(ok_cfg.oblivious_shaper_frame_bytes, 2048);
     assert_eq!(ok_cfg.oblivious_cover_cap, 4.0);
     assert_eq!(ok_cfg.oblivious_queue_cap, 12);
-    assert_eq!(ok_cfg.oblivious_shaper_path, "/api/v1/blind/opaque/query");
+    assert_eq!(ok_cfg.oblivious_shaper_path, "/api/v1/oblivious");
+    assert_eq!(ok_cfg.oblivious_pad_header, "X-Custom-Pad");
+    assert_eq!(ok_cfg.oblivious_cover_header, "X-Custom-Cover");
+    assert_ne!(ok_cfg.oblivious_pad_header, ok_cfg.oblivious_cover_header);
     assert!(!ok_cfg.oblivious_poisson_jitter);
 }
 
 #[test]
 fn live_e2e_uniform_frame_burst_smoothing_and_counterfactual() {
-    let path = "/api/v1/blind/opaque/query";
+    let path = "/api/v1/oblivious";
     let shaped_upstream = CaptureUpstream::start();
 
     let CliAction::Run(shaped_cfg) = ProxyConfig::from_args([
@@ -550,7 +557,7 @@ fn live_e2e_uniform_frame_burst_smoothing_and_counterfactual() {
 
 #[test]
 fn live_e2e_fail_closed_backpressure_429_never_bypasses() {
-    let path = "/api/v1/blind/opaque/query";
+    let path = "/api/v1/oblivious";
     let upstream = CaptureUpstream::start();
 
     let CliAction::Run(cfg) = ProxyConfig::from_args([
@@ -633,7 +640,7 @@ fn live_e2e_fail_closed_backpressure_429_never_bypasses() {
 
 #[test]
 fn live_e2e_constant_rate_and_bounded_cover_cap() {
-    let path = "/api/v1/blind/opaque/query";
+    let path = "/api/v1/oblivious";
     let upstream = CaptureUpstream::start();
 
     let CliAction::Run(cfg) = ProxyConfig::from_args([

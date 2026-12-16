@@ -1521,17 +1521,30 @@ fn e2e_mitm_hardening_integrity_hsts_redirects_and_host_isolation() {
     assert!(phead_404.contains(perm_expected));
 }
 
-fn run_mock_acme_p384_case(
+struct MockAcmeP384Spec<'a> {
     label: &'static str,
-    domain: &str,
-    cert_dir: &Path,
-    ca_cert: &Path,
-    ca_key: &Path,
-    acme_profile: Option<&str>,
-    expected_acct_alg: &str,
-    expected_acct_crv: &str,
+    domain: &'a str,
+    cert_dir: &'a Path,
+    ca_cert: &'a Path,
+    ca_key: &'a Path,
+    acme_profile: Option<&'a str>,
+    expected_acct_alg: &'a str,
+    expected_acct_crv: &'a str,
     expected_sig_len: usize,
-) {
+}
+
+fn run_mock_acme_p384_case(spec: &MockAcmeP384Spec<'_>) {
+    let MockAcmeP384Spec {
+        label,
+        domain,
+        cert_dir,
+        ca_cert,
+        ca_key,
+        acme_profile,
+        expected_acct_alg,
+        expected_acct_crv,
+        expected_sig_len,
+    } = *spec;
     let tmp = TempDir::new(label);
     let upstream = MockUpstream::start(label, 0, None);
     let acme_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock acme");
@@ -1541,7 +1554,7 @@ fn run_mock_acme_p384_case(
         listen: "127.0.0.1:0".parse().expect("listen"),
         http_listen: Some("127.0.0.1:0".parse().expect("http_listen")),
         cert_dir: Some(cert_dir.to_path_buf()),
-        acme_email: Some("ops@blindlabs.ai".to_owned()),
+        acme_email: Some("ops@example.com".to_owned()),
         acme_directory: format!("http://{}/directory", acme_addr),
         acme_profile: acme_profile.map(str::to_owned),
         acme_check_interval_secs: 3600,
@@ -1636,12 +1649,12 @@ fn run_mock_acme_p384_case(
                     match profile_owned.as_deref() {
                         Some(prof) => {
                             assert_eq!(payload_json.get_str("profile"), Some(prof));
-                            let without = build_new_order_payload(&[domain_owned.clone()], None);
+                            let without = build_new_order_payload(std::slice::from_ref(&domain_owned), None);
                             assert_ne!(payload_str, without);
                         }
                         None => {
                             assert!(payload_json.get("profile").is_none());
-                            let with_mtc = build_new_order_payload(&[domain_owned.clone()], Some("mtc"));
+                            let with_mtc = build_new_order_payload(std::slice::from_ref(&domain_owned), Some("mtc"));
                             assert_ne!(payload_str, with_mtc);
                         }
                     }
@@ -1772,17 +1785,17 @@ fn e2e_acme_p384_default_mtc_profile_and_legacy_p256_account_compat() {
     // 1. Cold ACME with --acme-profile mtc: P-384 ES384 account + "profile":"mtc" + P-384 SHA-384 CSR.
     let cert_dir_mtc = root.path().join("certs_mtc");
     fs::create_dir_all(&cert_dir_mtc).expect("create certs_mtc");
-    run_mock_acme_p384_case(
-        "mtc",
-        "mtc.acme.test",
-        &cert_dir_mtc,
-        &ca_cert,
-        &ca_key,
-        Some("mtc"),
-        "ES384",
-        "P-384",
-        96,
-    );
+    run_mock_acme_p384_case(&MockAcmeP384Spec {
+        label: "mtc",
+        domain: "mtc.acme.test",
+        cert_dir: &cert_dir_mtc,
+        ca_cert: &ca_cert,
+        ca_key: &ca_key,
+        acme_profile: Some("mtc"),
+        expected_acct_alg: "ES384",
+        expected_acct_crv: "P-384",
+        expected_sig_len: 96,
+    });
     let persisted_acct = EcKey::from_pem(&fs::read(cert_dir_mtc.join("account.key")).expect("read acct"))
         .expect("reload P-384 account key");
     assert_eq!(persisted_acct.curve(), EcCurve::P384);
@@ -1793,17 +1806,17 @@ fn e2e_acme_p384_default_mtc_profile_and_legacy_p256_account_compat() {
     fs::create_dir_all(&cert_dir_legacy).expect("create certs_legacy");
     let legacy_acct_pem = EcP256Key::generate().expect("gen legacy P-256").to_pem().expect("legacy pem");
     fs::write(cert_dir_legacy.join("account.key"), &legacy_acct_pem).expect("write legacy account.key");
-    run_mock_acme_p384_case(
-        "legacy",
-        "legacy.acme.test",
-        &cert_dir_legacy,
-        &ca_cert,
-        &ca_key,
-        None,
-        "ES256",
-        "P-256",
-        64,
-    );
+    run_mock_acme_p384_case(&MockAcmeP384Spec {
+        label: "legacy",
+        domain: "legacy.acme.test",
+        cert_dir: &cert_dir_legacy,
+        ca_cert: &ca_cert,
+        ca_key: &ca_key,
+        acme_profile: None,
+        expected_acct_alg: "ES256",
+        expected_acct_crv: "P-256",
+        expected_sig_len: 64,
+    });
 
     // 3. Unsupported curve (secp521r1) must fail closed on EcKey::from_pem.
     let p521_out = Command::new("openssl")

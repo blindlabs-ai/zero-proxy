@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
@@ -10,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::bpf_filter::{attach_udp_magic_socket_filter, UdpMagicFilterSpec, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES};
 use crate::error::ProxyError;
 use crate::lb::{LbStrategy, UpstreamTarget};
 use crate::ratelimit::RateLimiter;
@@ -32,35 +31,6 @@ pub const DEFAULT_UDP_PPS_BURST: u64 = 65_536;
 /// Default rate-limiter shard count (power of 2).
 pub const DEFAULT_UDP_RATE_SHARDS: usize = 4096;
 
-/// Canonical BlindVPN L3 wire magic header (`BVPN0001`).
-pub const BVPN_MAGIC: [u8; 8] = *b"BVPN0001";
-
-/// Minimum BVPN wire header length (`28 B`).
-pub const BVPN_HEADER_MIN_LEN: usize = 28;
-
-/// BVPN data datagram message type (`0x01`).
-pub const BVPN_MSG_DATA: u8 = 0x01;
-
-/// BVPN keepalive datagram message type (`0x02`).
-pub const BVPN_MSG_KEEPALIVE: u8 = 0x02;
-
-/// BVPN handshake init datagram message type (`0x10`).
-pub const BVPN_MSG_HANDSHAKE_INIT: u8 = 0x10;
-
-/// BVPN handshake response datagram message type (`0x11`).
-pub const BVPN_MSG_HANDSHAKE_RESP: u8 = 0x11;
-
-/// Exact byte length of a `BVPN0001` `MSG_HANDSHAKE_INIT` packet (`130 B`).
-pub const BVPN_HANDSHAKE_INIT_LEN: usize = 130;
-
-/// Exact byte length of a `BVPN0001` `MSG_HANDSHAKE_RESP` packet (`76 B`).
-pub const BVPN_HANDSHAKE_RESP_LEN: usize = 76;
-
-/// Minimum byte length of an authenticated `MSG_DATA` / `MSG_KEEPALIVE` frame (`44 B`).
-pub const BVPN_DATA_MIN_LEN: usize = 44;
-
-const BVPN_DATA_SESSION_ID_OFFSET: usize = 12;
-const BVPN_RESP_SESSION_ID_OFFSET: usize = 42;
 const DEFAULT_EWMA_COLD_US: u64 = 100;
 const REPLY_DRAIN_BUDGET: usize = 256;
 const LISTEN_READ_TIMEOUT_MS: u64 = 50;
@@ -69,11 +39,10 @@ const REPLY_IDLE_MED_US: u64 = 500;
 const REPLY_IDLE_SLOW_MS: u64 = 2;
 const REPLY_IDLE_MAX_MS: u64 = 10;
 const REPLY_IDLE_EMPTY_MS: u64 = 100;
-const BVPN_WAKE_FRAME: [u8; 10] = [b'B', b'V', b'P', b'N', b'0', b'0', b'0', b'1', 0x00, 0x00];
 
 fn env_direct_kernel_udp_enabled() -> bool {
     matches!(
-        std::env::var("BVPN_DIRECT_KERNEL_UDP")
+        std::env::var("ZERO_PROXY_UDP_KERNEL_BYPASS")
             .ok()
             .as_deref()
             .map(str::trim),
@@ -108,44 +77,167 @@ where
     }
 }
 
-/// Parsed `BVPN0001` client packet classification (zero-copy).
+/// Zero-copy classification of an inbound client-to-server UDP datagram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BvpnClientPacket {
+pub enum UdpClientPacket {
+    /// Unassociated handshake initiation; assign a fresh session via the load balancer.
     HandshakeInit,
-    Data { session_id: u64 },
-    Keepalive { session_id: u64 },
+    /// Authenticated session-bound datagram; stick to `session_id`'s backend.
+    Session { session_id: u64 },
+    /// Protocol-agnostic datagram routed purely by client 4-tuple NAT state.
+    PassThrough,
+    /// Invalid or unauthorized datagram dropped before NAT session allocation.
+    Drop,
 }
 
-/// Validates a client-to-server `BVPN0001` datagram without heap allocation.
-pub fn parse_bvpn_client_packet(pkt: &[u8]) -> Option<BvpnClientPacket> {
-    if pkt.len() < BVPN_HEADER_MIN_LEN || pkt[..8] != BVPN_MAGIC {
-        return None;
-    }
-    match pkt[8] {
-        BVPN_MSG_HANDSHAKE_INIT if pkt.len() == BVPN_HANDSHAKE_INIT_LEN => {
-            Some(BvpnClientPacket::HandshakeInit)
-        }
-        BVPN_MSG_DATA if pkt.len() >= BVPN_DATA_MIN_LEN => {
-            let sid = read_u64_le(pkt, BVPN_DATA_SESSION_ID_OFFSET)?;
-            Some(BvpnClientPacket::Data { session_id: sid })
-        }
-        BVPN_MSG_KEEPALIVE if pkt.len() >= BVPN_DATA_MIN_LEN => {
-            let sid = read_u64_le(pkt, BVPN_DATA_SESSION_ID_OFFSET)?;
-            Some(BvpnClientPacket::Keepalive { session_id: sid })
-        }
-        _ => None,
-    }
-}
+/// Compile-time composable UDP datagram classifier (Ben L. Titzer static layer).
+///
+/// External protocol crates implement this trait (or instantiate
+/// [`FramedMagicUdpClassifier`]) to plug protocol-specific wire magic filtering,
+/// session-id steering, and coherent kernel cBPF filters into [`UdpRelay`] with
+/// zero dynamic dispatch and zero protocol hardcoding inside `zero-proxy`.
+pub trait UdpDatagramClassifier: Send + Sync + Clone + 'static {
+    /// Classifies an inbound client-to-server UDP datagram without heap allocation.
+    fn classify_client(&self, pkt: &[u8]) -> UdpClientPacket;
 
-/// Extracts `session_id` from a backend-to-client `BVPN0001` `MSG_HANDSHAKE_RESP` datagram.
-pub fn extract_bvpn_resp_session_id(pkt: &[u8]) -> Option<u64> {
-    if pkt.len() == BVPN_HANDSHAKE_RESP_LEN
-        && pkt[..8] == BVPN_MAGIC
-        && pkt[8] == BVPN_MSG_HANDSHAKE_RESP
-    {
-        read_u64_le(pkt, BVPN_RESP_SESSION_ID_OFFSET)
-    } else {
+    /// Optionally extracts a newly assigned `session_id` from a backend-to-client
+    /// handshake response so subsequent client datagrams stick to that backend.
+    #[inline(always)]
+    fn extract_reply_session(&self, _pkt: &[u8]) -> Option<u64> {
         None
+    }
+
+    /// Optional kernel cBPF magic-prefix filter (`SO_ATTACH_FILTER`) coherent with
+    /// [`Self::classify_client`] (matches `thm-cbpf-userspace-coherence` in
+    /// `agda/ZeroProxyComposableLayers.agda`).
+    #[inline(always)]
+    fn kernel_magic_filter(&self) -> Option<UdpMagicFilterSpec> {
+        None
+    }
+
+    /// 10-byte loopback wake datagram accepted by [`Self::kernel_magic_filter`]
+    /// to unblock `recv_from()` cleanly on shutdown.
+    #[inline(always)]
+    fn wake_datagram(&self) -> [u8; 10] {
+        [0u8; 10]
+    }
+}
+
+/// Default protocol-agnostic UDP classifier that routes every datagram by client
+/// 4-tuple NAT state without magic-prefix filtering or packet drops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassThroughUdpClassifier;
+
+impl UdpDatagramClassifier for PassThroughUdpClassifier {
+    #[inline(always)]
+    fn classify_client(&self, _pkt: &[u8]) -> UdpClientPacket {
+        UdpClientPacket::PassThrough
+    }
+}
+
+/// Generic data-driven classifier for 8-byte magic-prefixed framed UDP protocols
+/// with handshake initiation/response and LE64 session-id stickiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramedMagicUdpClassifier {
+    /// Required 8-byte protocol magic at offset `0..8`.
+    pub magic: [u8; 8],
+    /// Minimum client wire header length in bytes.
+    pub header_min_len: usize,
+    /// Byte offset of the 1-byte message type tag.
+    pub msg_type_offset: usize,
+    /// Client handshake initiation message type tag.
+    pub msg_handshake_init: u8,
+    /// Exact byte length of a client handshake initiation datagram.
+    pub handshake_init_len: usize,
+    /// Server handshake response message type tag.
+    pub msg_handshake_resp: u8,
+    /// Exact byte length of a server handshake response datagram.
+    pub handshake_resp_len: usize,
+    /// Byte offset of the LE64 `session_id` in server handshake responses.
+    pub resp_session_id_offset: usize,
+    /// Client session-bearing message type tags (e.g. data + keepalive).
+    pub session_msg_types: [u8; 2],
+    /// Minimum byte length of a client session-bearing datagram.
+    pub session_min_len: usize,
+    /// Byte offset of the LE64 `session_id` in client session-bearing datagrams.
+    pub session_id_offset: usize,
+    /// When `true`, datagrams failing validation are dropped (and cBPF attached).
+    pub require_magic: bool,
+}
+
+impl FramedMagicUdpClassifier {
+    /// Builds the matching kernel [`UdpMagicFilterSpec`] for this protocol's magic.
+    #[inline(always)]
+    pub const fn magic_filter_spec(&self) -> UdpMagicFilterSpec {
+        UdpMagicFilterSpec::new(self.magic, DEFAULT_MIN_MAGIC_PAYLOAD_BYTES)
+    }
+
+    #[inline(always)]
+    fn invalid_verdict(&self) -> UdpClientPacket {
+        if self.require_magic {
+            UdpClientPacket::Drop
+        } else {
+            UdpClientPacket::PassThrough
+        }
+    }
+}
+
+impl UdpDatagramClassifier for FramedMagicUdpClassifier {
+    fn classify_client(&self, pkt: &[u8]) -> UdpClientPacket {
+        if pkt.len() < self.header_min_len
+            || pkt.len() < 8
+            || pkt[..8] != self.magic
+            || pkt.len() <= self.msg_type_offset
+        {
+            return self.invalid_verdict();
+        }
+        let msg_type = pkt[self.msg_type_offset];
+        if msg_type == self.msg_handshake_init && pkt.len() == self.handshake_init_len {
+            return UdpClientPacket::HandshakeInit;
+        }
+        if (msg_type == self.session_msg_types[0] || msg_type == self.session_msg_types[1])
+            && pkt.len() >= self.session_min_len
+        {
+            if let Some(session_id) = read_u64_le(pkt, self.session_id_offset) {
+                return UdpClientPacket::Session { session_id };
+            }
+        }
+        self.invalid_verdict()
+    }
+
+    fn extract_reply_session(&self, pkt: &[u8]) -> Option<u64> {
+        if pkt.len() == self.handshake_resp_len
+            && pkt.len() >= 8
+            && pkt[..8] == self.magic
+            && pkt.get(self.msg_type_offset) == Some(&self.msg_handshake_resp)
+        {
+            read_u64_le(pkt, self.resp_session_id_offset)
+        } else {
+            None
+        }
+    }
+
+    fn kernel_magic_filter(&self) -> Option<UdpMagicFilterSpec> {
+        if self.require_magic {
+            Some(self.magic_filter_spec())
+        } else {
+            None
+        }
+    }
+
+    fn wake_datagram(&self) -> [u8; 10] {
+        [
+            self.magic[0],
+            self.magic[1],
+            self.magic[2],
+            self.magic[3],
+            self.magic[4],
+            self.magic[5],
+            self.magic[6],
+            self.magic[7],
+            0x00,
+            0x00,
+        ]
     }
 }
 
@@ -153,6 +245,21 @@ fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     let slice = buf.get(offset..offset + 8)?;
     let arr: [u8; 8] = slice.try_into().ok()?;
     Some(u64::from_le_bytes(arr))
+}
+
+fn wake_frame_for_spec(spec: UdpMagicFilterSpec) -> [u8; 10] {
+    [
+        spec.magic[0],
+        spec.magic[1],
+        spec.magic[2],
+        spec.magic[3],
+        spec.magic[4],
+        spec.magic[5],
+        spec.magic[6],
+        spec.magic[7],
+        0x00,
+        0x00,
+    ]
 }
 
 /// Configuration for a single bidirectional UDP load-balanced front-door listener.
@@ -166,7 +273,7 @@ pub struct UdpLbConfig {
     pub pps_limit: u64,
     pub pps_burst: u64,
     pub rate_limit_shards: usize,
-    pub require_bvpn_magic: bool,
+    pub kernel_magic_filter: Option<UdpMagicFilterSpec>,
     pub kernel_bypass: bool,
     pub socket_tuner: Option<fn(&UdpSocket)>,
 }
@@ -186,7 +293,7 @@ impl PartialEq for UdpLbConfig {
             && self.pps_limit == other.pps_limit
             && self.pps_burst == other.pps_burst
             && self.rate_limit_shards == other.rate_limit_shards
-            && self.require_bvpn_magic == other.require_bvpn_magic
+            && self.kernel_magic_filter == other.kernel_magic_filter
             && self.kernel_bypass == other.kernel_bypass
             && tuner_eq
     }
@@ -195,7 +302,7 @@ impl PartialEq for UdpLbConfig {
 impl Eq for UdpLbConfig {}
 
 impl UdpLbConfig {
-    /// Creates a production-safe UDP load-balancer config with `BVPN0001` pre-alloc filtering.
+    /// Creates a protocol-agnostic UDP load-balancer config (pass-through by default).
     pub fn new(listen_addr: SocketAddr, upstreams: Vec<UpstreamTarget>) -> Self {
         Self {
             listen_addr,
@@ -206,7 +313,7 @@ impl UdpLbConfig {
             pps_limit: DEFAULT_UDP_PPS_RATE,
             pps_burst: DEFAULT_UDP_PPS_BURST,
             rate_limit_shards: DEFAULT_UDP_RATE_SHARDS,
-            require_bvpn_magic: true,
+            kernel_magic_filter: None,
             kernel_bypass: false,
             socket_tuner: None,
         }
@@ -932,6 +1039,7 @@ pub struct UdpRelayHandle {
     shutdown: Arc<AtomicBool>,
     table: Arc<NatTable>,
     kernel_bypass: bool,
+    wake_frame: [u8; 10],
 }
 
 impl fmt::Debug for UdpRelayHandle {
@@ -969,13 +1077,13 @@ impl UdpRelayHandle {
         if !self.shutdown.swap(true, Ordering::SeqCst) {
             self.table.notify_reply();
             if !self.kernel_bypass {
-                wake_udp_listener(self.local_addr);
+                wake_udp_listener(self.local_addr, self.wake_frame);
             }
         }
     }
 }
 
-fn wake_udp_listener(local_addr: SocketAddr) {
+fn wake_udp_listener(local_addr: SocketAddr, wake_frame: [u8; 10]) {
     let target = match local_addr {
         SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), v4.port())
@@ -991,27 +1099,31 @@ fn wake_udp_listener(local_addr: SocketAddr) {
         "0.0.0.0:0"
     };
     if let Ok(sock) = UdpSocket::bind(bind_addr) {
-        // Send a 10-byte BVPN0001 wake datagram so SO_ATTACH_FILTER passes it to unblock recv_from.
-        let _ = sock.send_to(&BVPN_WAKE_FRAME, target);
+        // Send a 10-byte wake datagram accepted by any attached SO_ATTACH_FILTER to unblock recv_from.
+        let _ = sock.send_to(&wake_frame, target);
     }
 }
 
-/// Zero-dependency, `#![forbid(unsafe_code)]` bidirectional NAT-table UDP front-door relay.
-pub struct UdpRelay {
+/// Zero-dependency, `#![forbid(unsafe_code)]` bidirectional NAT-table UDP front-door relay
+/// parameterized by a compile-time monomorphized [`UdpDatagramClassifier`].
+pub struct UdpRelay<C: UdpDatagramClassifier = PassThroughUdpClassifier> {
     listen_socket: Option<UdpSocket>,
     local_addr: SocketAddr,
     table: Arc<NatTable>,
     limiter: RateLimiter,
     counters: Arc<UdpLbCounters>,
     shutdown: Arc<AtomicBool>,
-    require_bvpn_magic: bool,
+    classifier: C,
+    kernel_magic_filter: Option<UdpMagicFilterSpec>,
+    wake_frame: [u8; 10],
     kernel_bypass: bool,
     sweep_interval_ms: u64,
     epoch: Instant,
 }
 
-impl UdpRelay {
-    /// Validates `config`, initializes the per-IP PPS limiter, and binds `config.listen_addr`.
+impl UdpRelay<PassThroughUdpClassifier> {
+    /// Validates `config`, initializes the per-IP PPS limiter, and binds `config.listen_addr`
+    /// with the default protocol-agnostic [`PassThroughUdpClassifier`].
     pub fn bind(config: UdpLbConfig) -> Result<Self, ProxyError> {
         Self::bind_with(
             config,
@@ -1020,11 +1132,33 @@ impl UdpRelay {
         )
     }
 
-    /// Binds a [`UdpRelay`] sharing caller-provided `shutdown` flag and `counters`.
+    /// Binds a protocol-agnostic [`UdpRelay`] sharing caller-provided `shutdown` flag and `counters`.
     pub fn bind_with(
         config: UdpLbConfig,
         shutdown: Arc<AtomicBool>,
         counters: Arc<UdpLbCounters>,
+    ) -> Result<Self, ProxyError> {
+        Self::bind_with_classifier(config, shutdown, counters, PassThroughUdpClassifier)
+    }
+}
+
+impl<C: UdpDatagramClassifier> UdpRelay<C> {
+    /// Binds a [`UdpRelay`] parameterized by a custom compile-time [`UdpDatagramClassifier`].
+    pub fn bind_classifier(config: UdpLbConfig, classifier: C) -> Result<Self, ProxyError> {
+        Self::bind_with_classifier(
+            config,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(UdpLbCounters::default()),
+            classifier,
+        )
+    }
+
+    /// Binds a [`UdpRelay`] sharing caller-provided `shutdown` flag, `counters`, and `classifier`.
+    pub fn bind_with_classifier(
+        config: UdpLbConfig,
+        shutdown: Arc<AtomicBool>,
+        counters: Arc<UdpLbCounters>,
+        classifier: C,
     ) -> Result<Self, ProxyError> {
         config.validate()?;
         let limiter = RateLimiter::new(
@@ -1032,6 +1166,13 @@ impl UdpRelay {
             config.pps_limit,
             config.pps_burst,
         )?;
+        let kernel_magic_filter = classifier
+            .kernel_magic_filter()
+            .or(config.kernel_magic_filter);
+        let wake_frame = match kernel_magic_filter {
+            Some(spec) => wake_frame_for_spec(spec),
+            None => classifier.wake_datagram(),
+        };
         let kernel_bypass = config.kernel_bypass || env_direct_kernel_udp_enabled();
         let (listen_socket, local_addr) = if kernel_bypass {
             counters.kernel_bypass_active.store(1, Ordering::Release);
@@ -1043,8 +1184,8 @@ impl UdpRelay {
             if let Some(tuner) = config.socket_tuner {
                 tuner(&sock);
             }
-            if config.require_bvpn_magic {
-                if crate::ebpf_bvpn::attach_bvpn_socket_filter(&sock).is_ok() {
+            if let Some(spec) = kernel_magic_filter {
+                if attach_udp_magic_socket_filter(&sock, spec).is_ok() {
                     counters.bpf_filter_attached.store(1, Ordering::Release);
                 } else {
                     counters.bpf_filter_attached.store(0, Ordering::Release);
@@ -1071,7 +1212,9 @@ impl UdpRelay {
             limiter,
             counters,
             shutdown,
-            require_bvpn_magic: config.require_bvpn_magic,
+            classifier,
+            kernel_magic_filter,
+            wake_frame,
             kernel_bypass,
             sweep_interval_ms,
             epoch: Instant::now(),
@@ -1091,6 +1234,7 @@ impl UdpRelay {
             shutdown: Arc::clone(&self.shutdown),
             table: Arc::clone(&self.table),
             kernel_bypass: self.kernel_bypass,
+            wake_frame: self.wake_frame,
         }
     }
 
@@ -1118,10 +1262,17 @@ impl UdpRelay {
         let reply_table = Arc::clone(&self.table);
         let reply_shutdown = Arc::clone(&self.shutdown);
         let reply_epoch = self.epoch;
+        let reply_classifier = self.classifier.clone();
         let reply_thread = thread::Builder::new()
-            .name("bp-udp-reply".to_owned())
+            .name("zp-udp-reply".to_owned())
             .spawn(move || {
-                run_reply_loop(reply_sock, reply_table, reply_shutdown, reply_epoch);
+                run_reply_loop(
+                    reply_sock,
+                    reply_table,
+                    reply_shutdown,
+                    reply_epoch,
+                    reply_classifier,
+                );
             })
             .map_err(|_| ProxyError::Io(ErrorKind::Other))?;
 
@@ -1136,7 +1287,7 @@ impl UdpRelay {
     pub fn spawn(self) -> Result<(UdpRelayHandle, JoinHandle<Result<(), ProxyError>>), ProxyError> {
         let handle = self.handle();
         let join = thread::Builder::new()
-            .name("bp-udp-ingress".to_owned())
+            .name("zp-udp-ingress".to_owned())
             .spawn(move || self.run())
             .map_err(|_| ProxyError::Io(ErrorKind::Other))?;
         Ok((handle, join))
@@ -1196,18 +1347,22 @@ impl UdpRelay {
             }
 
             let pkt = &buf[..n];
-            let session_id_opt = match parse_bvpn_client_packet(pkt) {
-                Some(BvpnClientPacket::HandshakeInit) => None,
-                Some(BvpnClientPacket::Data { session_id })
-                | Some(BvpnClientPacket::Keepalive { session_id }) => Some(session_id),
-                None => {
-                    if self.require_bvpn_magic {
-                        self.counters
-                            .dropped_invalid_magic
-                            .fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    None
+            if let Some(spec) = self.kernel_magic_filter {
+                if !spec.matches_payload(pkt) {
+                    self.counters
+                        .dropped_invalid_magic
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            let session_id_opt = match self.classifier.classify_client(pkt) {
+                UdpClientPacket::HandshakeInit | UdpClientPacket::PassThrough => None,
+                UdpClientPacket::Session { session_id } => Some(session_id),
+                UdpClientPacket::Drop => {
+                    self.counters
+                        .dropped_invalid_magic
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
             };
 
@@ -1236,7 +1391,7 @@ impl UdpRelay {
     }
 }
 
-/// Runs a blocking bidirectional NAT-table UDP route until `shutdown` is set.
+/// Runs a blocking protocol-agnostic bidirectional NAT-table UDP route until `shutdown` is set.
 pub fn serve_udp_route(
     config: UdpLbConfig,
     shutdown: Arc<AtomicBool>,
@@ -1245,11 +1400,22 @@ pub fn serve_udp_route(
     UdpRelay::bind_with(config, shutdown, counters)?.run()
 }
 
-fn run_reply_loop(
+/// Runs a blocking bidirectional NAT-table UDP route with a custom [`UdpDatagramClassifier`].
+pub fn serve_udp_route_with_classifier<C: UdpDatagramClassifier>(
+    config: UdpLbConfig,
+    shutdown: Arc<AtomicBool>,
+    counters: Arc<UdpLbCounters>,
+    classifier: C,
+) -> Result<(), ProxyError> {
+    UdpRelay::bind_with_classifier(config, shutdown, counters, classifier)?.run()
+}
+
+fn run_reply_loop<C: UdpDatagramClassifier>(
     listen_socket: UdpSocket,
     table: Arc<NatTable>,
     shutdown: Arc<AtomicBool>,
     epoch: Instant,
+    classifier: C,
 ) {
     let mut buf = [0u8; UDP_PACKET_BUF_BYTES];
     let mut poll_items: Vec<PollItem> = Vec::with_capacity(128);
@@ -1299,7 +1465,7 @@ fn run_reply_loop(
                 }
 
                 let pkt = &buf[..n];
-                if let Some(sid) = extract_bvpn_resp_session_id(pkt) {
+                if let Some(sid) = classifier.extract_reply_session(pkt) {
                     table.record_handshake_session_id(sid, item.backend_idx, item.slot_id);
                 }
 

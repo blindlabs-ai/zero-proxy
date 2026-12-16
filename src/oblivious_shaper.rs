@@ -40,12 +40,36 @@ pub const DEFAULT_OBLIVIOUS_QUEUE_CAP: usize = 64;
 /// Hard upper bound on FIFO queue capacity.
 pub const MAX_OBLIVIOUS_QUEUE_CAP: usize = 65_536;
 
-/// Default BlindCore oblivious query endpoint path protected by the shaper.
-pub const DEFAULT_OBLIVIOUS_SHAPER_PATH: &str = "/api/v1/blind/opaque/query";
+/// Default oblivious endpoint path protected by the shaper.
+pub const DEFAULT_OBLIVIOUS_SHAPER_PATH: &str = "/api/v1/oblivious";
+
+/// Default HTTP header recording the number of appended padding bytes.
+pub const DEFAULT_OBLIVIOUS_PAD_HEADER: &str = "X-Oblivious-Pad";
+
+/// Default HTTP header marking synthetic cover frames.
+pub const DEFAULT_OBLIVIOUS_COVER_HEADER: &str = "X-Oblivious-Cover";
 
 const MIN_TICK_SECS: f64 = 0.000_05;
 const MAX_EXP_FACTOR: f64 = 12.0;
 const MAX_COVER_DRAIN_BYTES: usize = 8192;
+
+fn is_http_header_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn validate_shaper_header_name(name: &str, err: &'static str) -> Result<(), ProxyError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(is_http_header_token_byte)
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("host")
+    {
+        return Err(ProxyError::Config(err));
+    }
+    Ok(())
+}
 
 /// Validated runtime settings for the L4 oblivious edge traffic shaper.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +79,8 @@ pub struct ShaperSettings {
     pub cover_cap: f64,
     pub queue_cap: usize,
     pub path: String,
+    pub pad_header: String,
+    pub cover_header: String,
     pub poisson_jitter: bool,
 }
 
@@ -66,6 +92,8 @@ impl Default for ShaperSettings {
             cover_cap: DEFAULT_OBLIVIOUS_COVER_CAP,
             queue_cap: DEFAULT_OBLIVIOUS_QUEUE_CAP,
             path: DEFAULT_OBLIVIOUS_SHAPER_PATH.to_owned(),
+            pad_header: DEFAULT_OBLIVIOUS_PAD_HEADER.to_owned(),
+            cover_header: DEFAULT_OBLIVIOUS_COVER_HEADER.to_owned(),
             poisson_jitter: true,
         }
     }
@@ -112,6 +140,19 @@ impl ShaperSettings {
         {
             return Err(ProxyError::Config(
                 "oblivious_shaper_frame_bytes must be in 256..=16777216",
+            ));
+        }
+        validate_shaper_header_name(
+            &self.pad_header,
+            "oblivious_pad_header must be a valid non-framing HTTP header token",
+        )?;
+        validate_shaper_header_name(
+            &self.cover_header,
+            "oblivious_cover_header must be a valid non-framing HTTP header token",
+        )?;
+        if self.pad_header.eq_ignore_ascii_case(&self.cover_header) {
+            return Err(ProxyError::Config(
+                "oblivious_pad_header and oblivious_cover_header must be distinct",
             ));
         }
         Ok(())
@@ -312,12 +353,31 @@ pub fn build_cover_body(frame_bytes: usize) -> Vec<u8> {
     body
 }
 
-/// Rewrites a forwarded HTTP/1.1 request head so `Content-Length`, `X-BlindCore-Oblivious-Pad`,
-/// and `Connection: close` reflect the exact padded frame size.
+/// Rewrites a forwarded HTTP/1.1 request head using the default generic shaper headers
+/// (`X-Oblivious-Pad` / `X-Oblivious-Cover`).
 pub fn rewrite_forwarded_head_for_frame(
     forwarded_head: &[u8],
     content_len: usize,
     pad_bytes: usize,
+) -> Result<Vec<u8>, ProxyError> {
+    rewrite_forwarded_head_for_frame_with_headers(
+        forwarded_head,
+        content_len,
+        pad_bytes,
+        DEFAULT_OBLIVIOUS_PAD_HEADER,
+        DEFAULT_OBLIVIOUS_COVER_HEADER,
+    )
+}
+
+/// Rewrites a forwarded HTTP/1.1 request head so `Content-Length`, `pad_header`,
+/// and `Connection: close` reflect the exact padded frame size while stripping any
+/// client-spoofed `pad_header` or `cover_header`.
+pub fn rewrite_forwarded_head_for_frame_with_headers(
+    forwarded_head: &[u8],
+    content_len: usize,
+    pad_bytes: usize,
+    pad_header: &str,
+    cover_header: &str,
 ) -> Result<Vec<u8>, ProxyError> {
     let head_no_term = forwarded_head
         .strip_suffix(b"\r\n\r\n")
@@ -339,8 +399,8 @@ pub fn rewrite_forwarded_head_for_frame(
             if trimmed.eq_ignore_ascii_case("content-length")
                 || trimmed.eq_ignore_ascii_case("transfer-encoding")
                 || trimmed.eq_ignore_ascii_case("connection")
-                || trimmed.eq_ignore_ascii_case("x-blindcore-oblivious-pad")
-                || trimmed.eq_ignore_ascii_case("x-blindcore-cover")
+                || trimmed.eq_ignore_ascii_case(pad_header)
+                || trimmed.eq_ignore_ascii_case(cover_header)
             {
                 continue;
             }
@@ -351,17 +411,34 @@ pub fn rewrite_forwarded_head_for_frame(
 
     let _ = write!(
         out,
-        "Content-Length: {}\r\nX-BlindCore-Oblivious-Pad: {}\r\nConnection: close\r\n\r\n",
-        content_len, pad_bytes
+        "Content-Length: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+        content_len, pad_header, pad_bytes
     );
     Ok(out)
 }
 
-/// Builds the HTTP/1.1 request head for an indistinguishable cover frame.
+/// Builds the HTTP/1.1 request head for an indistinguishable cover frame using
+/// [`DEFAULT_OBLIVIOUS_COVER_HEADER`].
 pub fn build_cover_request_head(
     upstream_path: &str,
     host: Option<&str>,
     frame_bytes: usize,
+) -> Vec<u8> {
+    build_cover_request_head_with_header(
+        upstream_path,
+        host,
+        frame_bytes,
+        DEFAULT_OBLIVIOUS_COVER_HEADER,
+    )
+}
+
+/// Builds the HTTP/1.1 request head for an indistinguishable cover frame tagged with
+/// `cover_header: 1`.
+pub fn build_cover_request_head_with_header(
+    upstream_path: &str,
+    host: Option<&str>,
+    frame_bytes: usize,
+    cover_header: &str,
 ) -> Vec<u8> {
     let host_val = host.unwrap_or("127.0.0.1");
     let head = format!(
@@ -369,9 +446,9 @@ pub fn build_cover_request_head(
          Host: {}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
-         X-BlindCore-Cover: 1\r\n\
+         {}: 1\r\n\
          Connection: close\r\n\r\n",
-        upstream_path, host_val, frame_bytes
+        upstream_path, host_val, frame_bytes, cover_header
     );
     head.into_bytes()
 }
@@ -790,7 +867,15 @@ fn run_shaper_loop(inner: Arc<ShaperInner>) {
             let req = job.req.lock().ok().and_then(|mut g| g.take());
             match req {
                 Some(r) => {
-                    let res = dispatch_real_frame(r, settings.frame_bytes, timeouts, &pools, &inner.stats);
+                    let res = dispatch_real_frame(
+                        r,
+                        settings.frame_bytes,
+                        &settings.pad_header,
+                        &settings.cover_header,
+                        timeouts,
+                        &pools,
+                        &inner.stats,
+                    );
                     job.complete(res);
                 }
                 None => job.complete(Err(ProxyError::ServiceUnavailable)),
@@ -803,6 +888,7 @@ fn run_shaper_loop(inner: Arc<ShaperInner>) {
                     dispatch_cover_frame(
                         &target,
                         settings.frame_bytes,
+                        &settings.cover_header,
                         timeouts,
                         &pools,
                         &inner.stats,
@@ -816,6 +902,8 @@ fn run_shaper_loop(inner: Arc<ShaperInner>) {
 fn dispatch_real_frame(
     mut req: ShapedUpstreamRequest,
     frame_bytes: usize,
+    pad_header: &str,
+    cover_header: &str,
     timeouts: ShaperUpstreamTimeouts,
     pools: &[Arc<UpstreamPool>],
     stats: &ObliviousShaperStats,
@@ -824,7 +912,13 @@ fn dispatch_real_frame(
         .get(req.route_idx)
         .ok_or(ProxyError::UpstreamUnavailable)?;
     let pad_bytes = pad_frame_body(&mut req.body, frame_bytes);
-    let head_bytes = rewrite_forwarded_head_for_frame(&req.forwarded_head, req.body.len(), pad_bytes)?;
+    let head_bytes = rewrite_forwarded_head_for_frame_with_headers(
+        &req.forwarded_head,
+        req.body.len(),
+        pad_bytes,
+        pad_header,
+        cover_header,
+    )?;
 
     let max_attempts = if pool.len() > 1 { 2 } else { 1 };
     let can_retry_after_send =
@@ -897,6 +991,7 @@ fn dispatch_real_frame(
 fn dispatch_cover_frame(
     target: &CoverRouteTarget,
     frame_bytes: usize,
+    cover_header: &str,
     timeouts: ShaperUpstreamTimeouts,
     pools: &[Arc<UpstreamPool>],
     stats: &ObliviousShaperStats,
@@ -917,10 +1012,11 @@ fn dispatch_cover_frame(
     let _ = stream.set_write_timeout(Some(timeouts.ttfb_timeout));
     let _ = stream.set_read_timeout(Some(timeouts.ttfb_timeout));
 
-    let head = build_cover_request_head(
+    let head = build_cover_request_head_with_header(
         &target.upstream_path,
         target.host_header.as_deref(),
         frame_bytes,
+        cover_header,
     );
     let body = build_cover_body(frame_bytes);
     if write_frame(&mut stream, &head, &body).is_err() {
@@ -1139,19 +1235,32 @@ mod tests {
 
     #[test]
     fn rewrite_head_replaces_length_and_strips_spoofed_headers() {
-        let raw = b"POST /api/v1/blind/opaque/query HTTP/1.1\r\n\
+        let raw = b"POST /api/v1/oblivious HTTP/1.1\r\n\
             Host: localhost\r\n\
             Content-Length: 10\r\n\
-            X-BlindCore-Cover: 1\r\n\
-            X-BlindCore-Oblivious-Pad: 999\r\n\
+            X-Oblivious-Cover: 1\r\n\
+            X-Oblivious-Pad: 999\r\n\
             Connection: keep-alive\r\n\r\n";
         let out = rewrite_forwarded_head_for_frame(raw, 2048, 2038).expect("rewrite");
         let text = std::str::from_utf8(&out).expect("utf8");
         assert!(text.contains("Content-Length: 2048\r\n"));
-        assert!(text.contains("X-BlindCore-Oblivious-Pad: 2038\r\n"));
-        assert!(!text.contains("X-BlindCore-Cover"));
-        assert!(!text.contains("X-BlindCore-Oblivious-Pad: 999"));
+        assert!(text.contains("X-Oblivious-Pad: 2038\r\n"));
+        assert!(!text.contains("X-Oblivious-Cover"));
+        assert!(!text.contains("X-Oblivious-Pad: 999"));
         assert!(!text.contains("Content-Length: 10"));
+
+        // Counterfactual: custom application headers replace generic defaults.
+        let custom = rewrite_forwarded_head_for_frame_with_headers(
+            raw,
+            2048,
+            2038,
+            "X-App-Pad",
+            "X-App-Cover",
+        )
+        .expect("custom rewrite");
+        assert_ne!(custom, out);
+        let custom_text = std::str::from_utf8(&custom).expect("utf8");
+        assert!(custom_text.contains("X-App-Pad: 2038\r\n"));
     }
 
     #[test]

@@ -19,8 +19,8 @@ use crate::blindbind::{
     HybridKeyPair, HybridPublicKey, Role, EXPORTER_LABEL, HYBRID_PROOF_LEN, HYBRID_PUBLIC_KEY_LEN,
 };
 use crate::bypass_hooks::{
-    default_bypass_hook, BlindVpnBypassHook, BypassAction, BypassDispatchSnapshot,
-    BypassDispatchTable, PacketMeta,
+    default_bypass_hook, BypassAction, BypassDispatchSnapshot, BypassDispatchTable,
+    DefaultBypassHook, KernelSafetyBypassHook, PacketMeta, StackBypassHook, StaticBypassChain,
 };
 use crate::umem_handoff::AlignedUmemSpscRing;
 use crate::config::{strip_host_port, ProxyConfig, STREAM_BUFFER_BYTES};
@@ -51,7 +51,8 @@ use crate::tls::{
     TlsCertStore, TlsServerStream,
 };
 use crate::udp_lb::{
-    render_udp_metrics_routes, UdpLbConfig, UdpLbCounters, UdpLbSnapshot, UdpRelay, UdpRelayHandle,
+    render_udp_metrics_routes, PassThroughUdpClassifier, UdpDatagramClassifier, UdpLbConfig,
+    UdpLbCounters, UdpLbSnapshot, UdpRelay, UdpRelayHandle,
 };
 
 const STATIC_CACHE_CAP: usize = 256;
@@ -225,7 +226,7 @@ impl ProbeThreadSlot {
     }
 }
 
-struct ProxyState {
+struct ProxyState<H: StackBypassHook = DefaultBypassHook> {
     config: RwLock<Arc<ProxyConfig>>,
     limiter: RwLock<Arc<RateLimiter>>,
     host_limiters: RwLock<Arc<HashMap<String, Arc<RateLimiter>>>>,
@@ -249,7 +250,7 @@ struct ProxyState {
     udp_routes: Vec<(SocketAddr, Arc<UdpLbCounters>)>,
     udp_handles: Vec<UdpRelayHandle>,
     oblivious_shaper: Arc<ObliviousShaper>,
-    bypass_dispatch: BypassDispatchTable<BlindVpnBypassHook>,
+    bypass_dispatch: BypassDispatchTable<H>,
     bypass_umem_ring: Arc<AlignedUmemSpscRing>,
 }
 
@@ -346,7 +347,7 @@ fn build_host_limiters(
     Ok(map)
 }
 
-impl ProxyState {
+impl<H: StackBypassHook> ProxyState<H> {
     fn current_config(&self) -> Arc<ProxyConfig> {
         read_arc_lock(&self.config)
     }
@@ -517,12 +518,19 @@ impl ProxyState {
 }
 
 /// Cloneable control and telemetry handle for a bound `ProxyServer`.
-#[derive(Clone)]
-pub struct ProxyHandle {
-    state: Arc<ProxyState>,
+pub struct ProxyHandle<H: StackBypassHook = DefaultBypassHook> {
+    state: Arc<ProxyState<H>>,
 }
 
-impl ProxyHandle {
+impl<H: StackBypassHook> Clone for ProxyHandle<H> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<H: StackBypassHook> ProxyHandle<H> {
     pub fn local_addr(&self) -> SocketAddr {
         self.state.local_addr
     }
@@ -616,19 +624,58 @@ impl ProxyHandle {
     }
 }
 
-/// Multi-threaded, lock-free, fixed-buffer HTTP/1.1 + TLS 1.3 + ACME v2 reverse proxy server.
-pub struct ProxyServer {
+/// Multi-threaded, lock-free, fixed-buffer HTTP/1.1 + TLS 1.3 + ACME v2 reverse proxy server
+/// parameterized at compile time by composable [`StackBypassHook`] (`H`) and
+/// [`UdpDatagramClassifier`] (`C`) layers (Ben L. Titzer static monomorphization).
+pub struct ProxyServer<
+    H: StackBypassHook = DefaultBypassHook,
+    C: UdpDatagramClassifier = PassThroughUdpClassifier,
+> {
     listener: TcpListener,
     http_listener: Option<TcpListener>,
     admin_listener: Option<TcpListener>,
-    udp_relays: Mutex<Vec<UdpRelay>>,
-    state: Arc<ProxyState>,
+    udp_relays: Mutex<Vec<UdpRelay<C>>>,
+    state: Arc<ProxyState<H>>,
 }
 
-impl ProxyServer {
+impl ProxyServer<DefaultBypassHook, PassThroughUdpClassifier> {
     /// Validates `config`, loads TLS certificates if configured, initializes the lock-free
-    /// rate limiter, and binds primary (and optional HTTP `:80` and loopback admin) TCP listeners.
-    pub fn bind(mut config: ProxyConfig) -> Result<Self, ProxyError> {
+    /// rate limiter, and binds primary (and optional HTTP `:80` and loopback admin) TCP listeners
+    /// with neutral default layers ([`DefaultBypassHook`] and [`PassThroughUdpClassifier`]).
+    pub fn bind(config: ProxyConfig) -> Result<Self, ProxyError> {
+        Self::bind_with_layers(config, default_bypass_hook(), PassThroughUdpClassifier)
+    }
+}
+
+impl<A: StackBypassHook, C: UdpDatagramClassifier>
+    ProxyServer<StaticBypassChain<KernelSafetyBypassHook, A>, C>
+{
+    /// Binds a `ProxyServer` composing an external `app_hook` strictly behind
+    /// [`KernelSafetyBypassHook`] via [`StaticBypassChain`], guaranteeing by type
+    /// construction that SSH (`tcp/22`), raw `tcp/80`, `ICMP`, `ICMPv6`, and `ARP`
+    /// remain in `PassToKernel` (matching `thm-kernel-safety-dominates` in
+    /// `agda/ZeroProxyComposableLayers.agda`).
+    pub fn bind_with_safe_layers(
+        config: ProxyConfig,
+        app_hook: A,
+        udp_classifier: C,
+    ) -> Result<Self, ProxyError> {
+        Self::bind_with_layers(
+            config,
+            StaticBypassChain::new(KernelSafetyBypassHook, app_hook),
+            udp_classifier,
+        )
+    }
+}
+
+impl<H: StackBypassHook, C: UdpDatagramClassifier> ProxyServer<H, C> {
+    /// Validates `config` and binds a `ProxyServer` with custom compile-time composable
+    /// bypass hook (`H`) and UDP datagram classifier (`C`) layers.
+    pub fn bind_with_layers(
+        mut config: ProxyConfig,
+        bypass_hook: H,
+        udp_classifier: C,
+    ) -> Result<Self, ProxyError> {
         config.finalize()?;
         config.canonicalize_static_dirs()?;
         let limiter = Arc::new(RateLimiter::new(
@@ -695,7 +742,7 @@ impl ProxyServer {
             let mut udp_cfg = UdpLbConfig::new(route.listen, targets);
             udp_cfg.strategy = config.lb_strategy;
             udp_cfg.socket_tuner = Some(crate::udp_sockbuf::tune_udp_socket_buffers);
-            let relay = UdpRelay::bind(udp_cfg)?;
+            let relay = UdpRelay::bind_classifier(udp_cfg, udp_classifier.clone())?;
             let handle = relay.handle();
             udp_routes.push((handle.local_addr(), handle.counters()));
             udp_handles.push(handle);
@@ -742,7 +789,7 @@ impl ProxyServer {
             udp_routes,
             udp_handles,
             oblivious_shaper,
-            bypass_dispatch: BypassDispatchTable::new(default_bypass_hook()),
+            bypass_dispatch: BypassDispatchTable::new(bypass_hook),
             bypass_umem_ring,
         });
 
@@ -792,7 +839,7 @@ impl ProxyServer {
             .unwrap_or(false)
     }
 
-    pub fn handle(&self) -> ProxyHandle {
+    pub fn handle(&self) -> ProxyHandle<H> {
         ProxyHandle {
             state: Arc::clone(&self.state),
         }
@@ -859,7 +906,7 @@ impl ProxyServer {
 
             let state = Arc::clone(&self.state);
             let spawn_res = thread::Builder::new()
-                .name("bp-worker".to_owned())
+                .name("zp-worker".to_owned())
                 .spawn(move || {
                     let conn_guard = guard;
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -915,7 +962,7 @@ impl ProxyServer {
         let cloned = listener.try_clone()?;
         let state = Arc::clone(&self.state);
         let handle = thread::Builder::new()
-            .name("bp-http80".to_owned())
+            .name("zp-http80".to_owned())
             .spawn(move || {
                 for incoming in cloned.incoming() {
                     if state.shutdown.load(Ordering::Acquire) {
@@ -955,7 +1002,7 @@ impl ProxyServer {
                     };
                     let st = Arc::clone(&state);
                     let _ = thread::Builder::new()
-                        .name("bp-http80-w".to_owned())
+                        .name("zp-http80-w".to_owned())
                         .spawn(move || {
                             let conn_guard = guard;
                             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -976,7 +1023,7 @@ impl ProxyServer {
         let cloned = listener.try_clone()?;
         let state = Arc::clone(&self.state);
         let handle = thread::Builder::new()
-            .name("bp-admin".to_owned())
+            .name("zp-admin".to_owned())
             .spawn(move || {
                 for incoming in cloned.incoming() {
                     if state.shutdown.load(Ordering::Acquire) {
@@ -997,7 +1044,7 @@ impl ProxyServer {
                     }
                     let st = Arc::clone(&state);
                     let _ = thread::Builder::new()
-                        .name("bp-admin-w".to_owned())
+                        .name("zp-admin-w".to_owned())
                         .spawn(move || {
                             let _ = catch_unwind(AssertUnwindSafe(|| {
                                 handle_admin_connection(stream, &st);
@@ -1021,7 +1068,7 @@ impl ProxyServer {
         for relay in relays {
             let (_, join) = relay.spawn()?;
             let wrapper = thread::Builder::new()
-                .name("bp-udp-wait".to_owned())
+                .name("zp-udp-wait".to_owned())
                 .spawn(move || {
                     let _ = join.join();
                 })
@@ -1037,7 +1084,7 @@ impl ProxyServer {
         }
         let state = Arc::clone(&self.state);
         thread::Builder::new()
-            .name("bp-signals".to_owned())
+            .name("zp-signals".to_owned())
             .spawn(move || {
                 while !state.shutdown.load(Ordering::Acquire) {
                     if take_sighup() {
@@ -1069,7 +1116,7 @@ impl ProxyServer {
         let state = Arc::clone(&self.state);
         let cert_store = Arc::clone(store);
         thread::Builder::new()
-            .name("bp-acme".to_owned())
+            .name("zp-acme".to_owned())
             .spawn(move || {
                 let mut fail_streak = 0usize;
                 loop {
@@ -1140,18 +1187,21 @@ enum AcquireError {
     PerIpLimit,
 }
 
-struct ConnectionGuard {
-    counter: Arc<ProxyState>,
+struct ConnectionGuard<H: StackBypassHook> {
+    counter: Arc<ProxyState<H>>,
     _ip_guard: ConnGuard,
 }
 
-impl Drop for ConnectionGuard {
+impl<H: StackBypassHook> Drop for ConnectionGuard<H> {
     fn drop(&mut self) {
         self.counter.active_conns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn try_acquire_conn(state: &Arc<ProxyState>, peer_ip: IpAddr) -> Result<ConnectionGuard, AcquireError> {
+fn try_acquire_conn<H: StackBypassHook>(
+    state: &Arc<ProxyState<H>>,
+    peer_ip: IpAddr,
+) -> Result<ConnectionGuard<H>, AcquireError> {
     let Some(ip_guard) = state.current_ip_conn_limiter().try_acquire(peer_ip) else {
         return Err(AcquireError::PerIpLimit);
     };
@@ -1218,7 +1268,11 @@ fn maybe_consume_proxy_v2(
     Ok(proxied_ip)
 }
 
-fn handle_primary_connection(stream: TcpStream, peer: SocketAddr, state: &ProxyState) {
+fn handle_primary_connection<H: StackBypassHook>(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: &ProxyState<H>,
+) {
     let _ = stream.set_nodelay(true);
     let initial_cfg = state.current_config();
 
@@ -1371,7 +1425,11 @@ fn handle_primary_connection(stream: TcpStream, peer: SocketAddr, state: &ProxyS
     let _ = transport.shutdown(Shutdown::Both);
 }
 
-fn handle_http80_connection(stream: TcpStream, peer: SocketAddr, state: &ProxyState) {
+fn handle_http80_connection<H: StackBypassHook>(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: &ProxyState<H>,
+) {
     let _ = stream.set_nodelay(true);
     let cfg = state.current_config();
     let mut transport = ClientTransport::Plain(stream);
@@ -1438,7 +1496,7 @@ fn handle_http80_connection(stream: TcpStream, peer: SocketAddr, state: &ProxySt
     let _ = transport.shutdown(Shutdown::Both);
 }
 
-fn handle_admin_connection(stream: TcpStream, state: &ProxyState) {
+fn handle_admin_connection<H: StackBypassHook>(stream: TcpStream, state: &ProxyState<H>) {
     let _ = stream.set_nodelay(true);
     let mut transport = ClientTransport::Plain(stream);
     let _ = transport.set_write_timeout(Some(Duration::from_millis(2_000)));
@@ -1553,7 +1611,7 @@ fn handle_admin_connection(stream: TcpStream, state: &ProxyState) {
     let _ = transport.shutdown(Shutdown::Both);
 }
 
-fn build_admin_metrics_json(state: &ProxyState) -> String {
+fn build_admin_metrics_json<H: StackBypassHook>(state: &ProxyState<H>) -> String {
     let snap = state.stats.snapshot();
     let active_conns = state.active_conns.load(Ordering::Acquire);
     let reload_count = state.reload_count.load(Ordering::Acquire);
@@ -1725,11 +1783,11 @@ fn build_admin_metrics_json(state: &ProxyState) -> String {
     out
 }
 
-struct RequestCtx<'a> {
+struct RequestCtx<'a, H: StackBypassHook> {
     client: &'a mut ClientTransport,
     peer_ip: IpAddr,
     cfg: &'a ProxyConfig,
-    state: &'a ProxyState,
+    state: &'a ProxyState<H>,
     in_buf: &'a mut [u8],
     filled: usize,
     out_buf: &'a mut [u8],
@@ -1760,10 +1818,10 @@ struct ProxiedRouteArgs<'a> {
     is_websocket: bool,
 }
 
-struct ManifestCtx<'a> {
+struct ManifestCtx<'a, H: StackBypassHook> {
     client: &'a mut ClientTransport,
     cfg: &'a ProxyConfig,
-    state: &'a ProxyState,
+    state: &'a ProxyState<H>,
     out_buf: &'a mut [u8],
     response_started: &'a mut bool,
 }
@@ -1790,7 +1848,6 @@ impl TimeoutSource for File {
     }
 }
 
-#[cfg(test)]
 impl TimeoutSource for io::Cursor<Vec<u8>> {
     fn set_io_read_timeout(&self, _dur: Option<Duration>) -> io::Result<()> {
         Ok(())
@@ -1812,7 +1869,9 @@ struct CopyErrors {
     write: ProxyError,
 }
 
-fn handle_single_request(ctx: &mut RequestCtx<'_>) -> Result<RequestOutcome, (ProxyError, Option<u64>)> {
+fn handle_single_request<H: StackBypassHook>(
+    ctx: &mut RequestCtx<'_, H>,
+) -> Result<RequestOutcome, (ProxyError, Option<u64>)> {
     let req = parse_request(&ctx.in_buf[..ctx.filled], u64::MAX, ctx.cfg.max_headers)
         .map_err(|e| (e, None))?;
     *ctx.req_id = resolve_request_id(&req);
@@ -2128,8 +2187,8 @@ fn decode_chunked_wire_bytes(mut src: &[u8]) -> Result<Vec<u8>, ProxyError> {
     Ok(out)
 }
 
-fn handle_shaped_route(
-    ctx: &mut RequestCtx<'_>,
+fn handle_shaped_route<H: StackBypassHook>(
+    ctx: &mut RequestCtx<'_, H>,
     args: &ProxiedRouteArgs<'_>,
 ) -> Result<RequestOutcome, (ProxyError, Option<u64>)> {
     let slot = ctx.state.oblivious_shaper.try_reserve_slot().map_err(|e| {
@@ -2276,8 +2335,8 @@ fn handle_shaped_route(
     })
 }
 
-fn compact_leftover_if_keepalive(
-    ctx: &mut RequestCtx<'_>,
+fn compact_leftover_if_keepalive<H: StackBypassHook>(
+    ctx: &mut RequestCtx<'_, H>,
     consumed_end: usize,
     keep_alive: bool,
 ) -> usize {
@@ -2289,8 +2348,8 @@ fn compact_leftover_if_keepalive(
     leftover_len
 }
 
-fn handle_proxied_route(
-    ctx: &mut RequestCtx<'_>,
+fn handle_proxied_route<H: StackBypassHook>(
+    ctx: &mut RequestCtx<'_, H>,
     args: &ProxiedRouteArgs<'_>,
 ) -> Result<RequestOutcome, (ProxyError, Option<u64>)> {
     let is_tls = ctx.client.is_tls();
@@ -2999,8 +3058,8 @@ fn file_mtime_ns(meta: &std::fs::Metadata) -> Option<u128> {
         .map(|d| d.as_nanos())
 }
 
-fn get_or_compute_static_digest(
-    state: &ProxyState,
+fn get_or_compute_static_digest<H: StackBypassHook>(
+    state: &ProxyState<H>,
     path: &Path,
     file: &mut File,
     file_len: u64,
@@ -3062,8 +3121,8 @@ fn hash_open_file(file: &mut File, file_len: u64, buf: &mut [u8]) -> Result<[u8;
     Ok(hasher.finalize())
 }
 
-fn serve_integrity_manifest(
-    ctx: &mut ManifestCtx<'_>,
+fn serve_integrity_manifest<H: StackBypassHook>(
+    ctx: &mut ManifestCtx<'_, H>,
     req_host: Option<&str>,
     is_head: bool,
 ) -> Result<(), ProxyError> {
@@ -3263,8 +3322,8 @@ fn has_signed_slab_headers(req: &ParsedRequest<'_>) -> bool {
     )
 }
 
-fn serve_blindbind_manifest(
-    ctx: &mut ManifestCtx<'_>,
+fn serve_blindbind_manifest<H: StackBypassHook>(
+    ctx: &mut ManifestCtx<'_, H>,
     req_host: Option<&str>,
     is_head: bool,
 ) -> Result<(), ProxyError> {
@@ -3314,8 +3373,8 @@ fn serve_blindbind_manifest(
     write_json_manifest_response(ctx, &body, is_tls, is_head)
 }
 
-fn write_json_manifest_response(
-    ctx: &mut ManifestCtx<'_>,
+fn write_json_manifest_response<H: StackBypassHook>(
+    ctx: &mut ManifestCtx<'_, H>,
     body: &str,
     is_tls: bool,
     is_head: bool,
@@ -3341,8 +3400,8 @@ fn write_json_manifest_response(
     Ok(())
 }
 
-fn serve_static_path(
-    ctx: &mut RequestCtx<'_>,
+fn serve_static_path<H: StackBypassHook>(
+    ctx: &mut RequestCtx<'_, H>,
     file_path: &Path,
     allow_cors: bool,
     is_head: bool,

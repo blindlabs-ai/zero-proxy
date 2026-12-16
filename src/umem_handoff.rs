@@ -1,11 +1,8 @@
-#![forbid(unsafe_code)]
-#![deny(missing_docs)]
-
 //! General-purpose `BLIND_UMEM0` zero-copy DMA descriptor ring and fair-share
 //! CPU-cap (`10%` default leeway) handoff API for `zero-proxy`.
 //!
-//! Any tunnel or network engine (such as `blindvpn`, custom `AF_XDP` forwarders,
-//! or isolated OS compartments) can implement [`UmemPacketHook`] to steer packets
+//! Any tunnel or network engine (such as custom `AF_XDP` forwarders,
+//! encrypted UDP overlays, or isolated OS compartments) can implement [`UmemPacketHook`] to steer packets
 //! in-place inside a shared fixed-frame [`UmemArena`] without `sk_buff` copies or
 //! loopback TCP serialization.
 
@@ -52,13 +49,13 @@ pub struct UmemDesc {
 }
 
 /// 64-byte cache-line-aligned `#[repr(C, align(64))]` UMEM handoff descriptor
-/// shared across `zero-proxy` and `blindvpn` (`BLIND_UMEM0` SPSC ABI).
+/// shared across `zero-proxy` and external tunnel engines (`BLIND_UMEM0` SPSC ABI).
 ///
 /// The leading 16 bytes match [`UmemDesc`] field-for-field, followed by
-/// monotonic timestamp, `BVPN0001` session id, L4 protocol/port metadata,
+/// monotonic timestamp, opaque session id, L4 protocol/port metadata,
 /// compile-time route slot, and action tag padded to one 64-byte cache line.
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UmemHandoffDesc {
     /// Index of the frame slot inside the UMEM arena.
     pub frame_id: u32,
@@ -72,7 +69,7 @@ pub struct UmemHandoffDesc {
     pub flow_hash: u32,
     /// Monotonic RX/TX timestamp in nanoseconds.
     pub ts_ns: u64,
-    /// Associated `BVPN0001` session identifier (`0` if unassociated).
+    /// Associated opaque tunnel session identifier (`0` if unassociated).
     pub session_id: u64,
     /// Packed L4 protocol and destination port (`((proto as u32) << 16) | dst_port`).
     pub proto_port: u32,
@@ -82,24 +79,6 @@ pub struct UmemHandoffDesc {
     pub action_tag: u16,
     /// Zeroed cache-line padding to 64 bytes.
     pub _reserved: [u8; 24],
-}
-
-impl Default for UmemHandoffDesc {
-    fn default() -> Self {
-        Self {
-            frame_id: 0,
-            offset: 0,
-            len: 0,
-            flags: 0,
-            flow_hash: 0,
-            ts_ns: 0,
-            session_id: 0,
-            proto_port: 0,
-            route_slot: 0,
-            action_tag: 0,
-            _reserved: [0u8; 24],
-        }
-    }
 }
 
 impl From<UmemDesc> for UmemHandoffDesc {
