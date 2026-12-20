@@ -44,6 +44,8 @@ const RHO_ROT: [u32; 24] = [
     1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
 ];
 
+const MOD5: [usize; 10] = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4];
+
 fn keccak_f1600(state: &mut [u64; 25]) {
     for &rc in &RC {
         let mut c = [0u64; 5];
@@ -51,7 +53,7 @@ fn keccak_f1600(state: &mut [u64; 25]) {
             c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
         }
         for x in 0..5 {
-            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            let d = c[MOD5[x + 4]] ^ c[MOD5[x + 1]].rotate_left(1);
             for y in 0..5 {
                 state[x + 5 * y] ^= d;
             }
@@ -74,7 +76,7 @@ fn keccak_f1600(state: &mut [u64; 25]) {
                 state[row + 4],
             ];
             for x in 0..5 {
-                state[row + x] = t[x] ^ ((!t[(x + 1) % 5]) & t[(x + 2) % 5]);
+                state[row + x] = t[x] ^ ((!t[MOD5[x + 1]]) & t[MOD5[x + 2]]);
             }
         }
 

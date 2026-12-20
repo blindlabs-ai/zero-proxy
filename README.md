@@ -5,13 +5,41 @@ Zero-dependency, zero-spill, fixed-buffer `HTTP/1.1` + `TLS 1.3` + `ACME v2` rev
 | Property | Specification |
 | :--- | :--- |
 | **Repository** | https://github.com/blindlabs-ai/zero-proxy |
-| **External Rust Crates** | `0` (`Cargo.lock` has zero third-party dependencies; Rust `std` + system OpenSSL 3.x) |
+| **External Rust Crates** | `0` (`Cargo.lock` has zero third-party dependencies; Rust `std`, sibling Rattle core `proxy_core`, and system OpenSSL 3.x) |
+| **Formal Core & Proofs** | Native Rattle `.rt` crate (`proxy_core`, re-exported as `zero_proxy::rattle_core`) built via `zero build` / `zero test`; `11` AnTT theorems (`proved = True`, `0` axioms, `0` holes) |
 | **Zero-Spill Safety Model** | `#[forbid(unsafe_code)]` across all non-FFI modules; fixed `64 KiB` header buffers; `Copy` `ProxyError`; register-only DAG eBPF; Nightly Miri clean |
 | **L7 Load Balancer & Shield** | `P2C` Peak-EWMA, `RoundRobin`, `IpHash`, 3-strike circuit breaker + single-token half-open recovery, per-route bulkheads, split phase timeouts, `route_defer_first_byte`, SSE flush, WebSocket `101` splice |
 | **Multi-Tenant Cell Scaling** | Sorted `include_dir` drop-ins with atomic `SIGHUP` rollback, isolated per-host `host_rps`, `PROXY protocol v2` + `trusted_proxies`, loopback `admin_listen` (`/healthz`, `/readyz`, `/metrics`) |
 | **TLS, PQ & XDP Surface** | OpenSSL 3.x TLS 1.2+/1.3, SNI hot-swap, RFC 8555 ACME v2, hybrid Ed25519 + ML-DSA-87 RFC 8446 binding, pure-Rust XDP/eBPF + cBPF + `SO_REUSEPORT` compiler/verifier/VM |
 | **Composable Layer Architecture** | Zero-cost static monomorphization (`ProxyServer<H, C>`, `StackBypassHook`, `StaticBypassChain`, `UdpDatagramClassifier`, `UdpMagicFilterSpec`) verified in `--cubical --safe` Agda (`agda/ZeroProxyComposableLayers.agda`) |
 | **License** | Apache License, Version 2.0 ([LICENSE](LICENSE) & [NOTICE](NOTICE)) |
+
+---
+
+![zero-proxy + Rattle proxy_core optimization and verification receipts](assets/zero_proxy_rattle_bench.svg)
+
+## Native Rattle Core (`proxy_core`) & `zero --perf` Receipts
+
+`Cargo.toml` integrates the sibling local Rattle protocol core `proxy_core` (`../zero-proxy-rattle/crates/proxy_core`, re-exported as `zero_proxy::rattle_core`) with **zero** third-party crates (`Cargo.lock` external `"source ="` count == `0`):
+
+- **Native `.rt` Build via `zero`:** `proxy_core/src/lib.rt` carries `#![dialect(Rust)]`, which plain `cargo` rejects. Build and test with `zero build --release` and `zero test --release --lib` so `zero` compiles `proxy_core` natively alongside `zero-proxy`.
+- **Verified Proof Seam (`11` AnTT Theorems, `proved = True`):** `zero-proxy-rattle/crates/proxy_core/proofs/ProxyCore.antt` proves `0`-axiom, `0`-hole invariants over the abstract `Nat`/`Bool` model:
+  - Token bucket safety & conservation (4): `refill-preserves-bound`, `take-preserves-bound`, `take-conserves-tokens`, `take-rejected-unchanged`.
+  - Counterfactual knockouts (2): `take-exceeding-cap-knockout`, `bucket-knockout-disjoint`.
+  - MessagePack framing bounds (5): `msgpack-bin8-lt-bin16`, `msgpack-bin16-lt-bin32`, `msgpack-bin8-lt-bin32`, `msgpack-bin-header-min-two`, `msgpack-bin-header-max-five`.
+- **`zero --perf` Self-Optimization (`src/blindbind/sha3.rs`):** Replaced runtime `% 5` inside `keccak_f1600` at loop depths 2 and 3 (`[PERF-04 high]`, `240c` + `360c` = `600c` penalty) with `const MOD5: [usize; 10] = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4];`, eliminating both `sha3.rs` `[PERF-04 high]` findings (`2 -> 0`; total `src/` `perf_high` `4 -> 2`, `ed25519.rs` unchanged). Parity verified bit-exact against NIST FIPS 202 vectors plus 512 random SplitMix64 inputs across `SHA3-256`, `SHA3-512`, `SHAKE128`, and `SHAKE256`.
+
+### Verified Benchmark Receipts (`rustc -O -C target-cpu=native`, best of 7 runs)
+
+| Kernel / Path | Before | After | Delta / Throughput |
+| :--- | ---: | ---: | ---: |
+| `sha3.rs` `[PERF-04 high]` (`zero --perf`) | `2` (`600c`) | `0` (`0c`) | `-100%` findings |
+| `src/` total `perf_high` (`zero --perf`) | `4` | `2` | `ed25519.rs` unchanged |
+| `SHA3-256` (`136 B`, 1 block) | `1902.04 ns` | `1792.86 ns` | `1.061x` (`-5.7%` latency) |
+| `SHA3-256` (`4 KiB`, 31 blocks) | `30097.12 ns` (`129.8 MiB/s`) | `27088.50 ns` (`144.2 MiB/s`) | `1.111x` (`-10.0%` latency) |
+| `proxy_core::parse_request_line` (`32 B` GET) | -- | `59.72 ns` | `16.74 Mreq/s` |
+| `proxy_core::scan_header_terminator` (`79 B` header) | -- | `50.89 ns` | `19.65 Mops/s` |
+| `proxy_core::TokenBucket::try_take` (milli-token) | -- | `2.01 ns` | `496.86 Mops/s` |
 
 ---
 
@@ -148,7 +176,11 @@ Longest-prefix host-scoped `route` / `route_preserve` rules let operators combin
 ### 1. Build Release Binary & Run End-to-End Example
 
 ```bash
-env -u RUSTFLAGS cargo build --release --offline
+# Recommended (compiles native Rattle proxy_core/src/lib.rt):
+zero build --release
+zero test --release --lib
+
+# Legacy Cargo examples (after stripping #![dialect(Rust)] if building without zero):
 env -u RUSTFLAGS cargo run --example reverse_proxy --release --offline
 ```
 
@@ -218,8 +250,9 @@ agda -i agda agda/ZeroProxyComposableLayers.agda
 ## Repository Layout
 
 ```text
-Cargo.toml                          # Zero-dependency Rust crate manifest (Apache-2.0, LTO release profile)
+Cargo.toml                          # Crate manifest (0 third-party crates; local Rattle proxy_core, LTO release)
 Cargo.lock                          # Deterministic lockfile (0 external crates)
+assets/zero_proxy_rattle_bench.svg  # Dark-mode ASCII receipt chart (MOD5 LUT, proxy_core, AnTT proofs)
 agda/ZeroProxyComposableLayers.agda # Constructive --cubical --safe proof of composable layer laws
 configs/example.conf                # General-purpose INI configuration template (HTTP + optional TLS/ACME)
 configs/multitenant.conf            # Production multi-tenant shared-cell + dedicated-silo template
@@ -263,6 +296,8 @@ NOTICE                              # Attribution and trademark notice
 ## Verification & Test Suite
 
 ```bash
+zero --perf src
+zero test --release --lib           # 94 passed; 0 failed; 0 ignored
 env -u RUSTFLAGS cargo clippy --all-targets --offline -- -D warnings
 env -u RUSTFLAGS cargo test --release --offline
 env -u RUSTFLAGS cargo test --release --offline --test lb_resilience_e2e
