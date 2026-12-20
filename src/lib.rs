@@ -31,6 +31,7 @@ pub mod udp_sockbuf;
 #[forbid(unsafe_code)]
 #[deny(missing_docs)]
 pub mod umem_handoff;
+pub use proxy_core as rattle_core;
 pub use acme::AcmeChallengeStore;
 pub use bpf_filter::{
     attach_udp_magic_socket_filter, build_udp_magic_cbpf_filter, build_udp_magic_xdp_prog,

@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "proxy_core"
+version = "0.1.0"
+
+[[package]]
 name = "zero-proxy"
 version = "0.1.0"
+dependencies = [
+ "proxy_core",
+]

@@ -164,6 +164,9 @@ impl<'a> ParsedResponse<'a> {
 /// Returns `Ok(Some(end_offset))` where `end_offset` is the byte index immediately
 /// after `\r\n\r\n`, or `Ok(None)` if more bytes are needed.
 pub fn scan_header_terminator(buf: &[u8]) -> Result<Option<usize>, ProxyError> {
+    if let Some(end) = proxy_core::scan_header_terminator(buf) {
+        return Ok(Some(end));
+    }
     let mut i = 0;
     while i < buf.len() {
         match buf[i] {
@@ -956,6 +959,13 @@ fn write_slice(cursor: &mut io::Cursor<&mut [u8]>, bytes: &[u8]) -> Result<(), P
 }
 
 fn parse_request_line(line: &[u8]) -> Result<(&str, &str, u8), ProxyError> {
+    if let Some(rl) = proxy_core::parse_request_line(line) {
+        let method = std::str::from_utf8(rl.method)
+            .map_err(|_| ProxyError::BadRequest("non-ascii method\n"))?;
+        let target = std::str::from_utf8(rl.target)
+            .map_err(|_| ProxyError::BadRequest("non-ascii target\n"))?;
+        return Ok((method, target, rl.version_minor));
+    }
     let sp1 = line
         .iter()
         .position(|&b| b == b' ')

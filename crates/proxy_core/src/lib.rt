@@ -1,0 +1,336 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+//! Pure 1-line-diff Rattle/Rust protocol core extracted from `zero-proxy` and `blindcall-rs`:
+//! - Zero-alloc HTTP/1.x request-line parser & header terminator scan (rejects CRLF smuggling
+//!   and oversized methods/targets)
+//! - Milli-token `TokenBucket` rate limiter (`refill`, `try_take` preserving `tokens <= capacity`)
+//! - Deterministic L7 weighted backend router (`select_backend`)
+//! - MessagePack binary/string/integer framing bounds and constant-time byte compare
+//!
+//! Compiles natively under Rattle (`proved = True`) and cross-compiles with
+//! 1-line strip (`#![dialect(Rust)]`) to `x86_64-unknown-linux-musl`,
+//! `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, and `wasm32-unknown-unknown`.
+
+pub const MAX_REQUEST_LINE_BYTES: usize = 8192;
+pub const MAX_METHOD_BYTES: usize = 16;
+pub const MAX_TARGET_BYTES: usize = 4096;
+pub const TOKEN_SCALE: u64 = 1000;
+
+/// Parsed zero-alloc view of an HTTP/1.0 or HTTP/1.1 request line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestLine<'a> {
+    pub method: &'a [u8],
+    pub target: &'a [u8],
+    pub version_minor: u8,
+}
+
+#[inline]
+const fn is_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+    )
+}
+
+#[inline]
+const fn is_vchar(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7e
+}
+
+/// Scans `buf` for the `\r\n\r\n` header terminator while rejecting bare CR or bare LF.
+/// Returns `Some(end_offset)` immediately after `\r\n\r\n`, or `None` if incomplete or invalid.
+pub fn scan_header_terminator(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\r' {
+            if i + 1 < buf.len() {
+                if buf[i + 1] != b'\n' {
+                    return None;
+                }
+                if i >= 2 && buf[i - 2] == b'\r' && buf[i - 1] == b'\n' {
+                    return Some(i + 2);
+                }
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if b == b'\n' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strictly parses a single HTTP/1.0 or HTTP/1.1 request line with zero allocation.
+/// Rejects CRLF/bare-CR/bare-LF smuggling, invalid method tokens, non-origin targets,
+/// `#`/`\` in targets, oversized lines/methods/targets, and unsupported HTTP versions.
+pub fn parse_request_line<'a>(buf: &'a [u8]) -> Option<RequestLine<'a>> {
+    if buf.is_empty() || buf.len() > MAX_REQUEST_LINE_BYTES {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut sp1: Option<usize> = None;
+    let mut sp2: Option<usize> = None;
+    while i < buf.len() {
+        let b = buf[i];
+        if b == b'\r' || b == b'\n' {
+            return None;
+        }
+        if b == b' ' {
+            if sp1.is_none() {
+                sp1 = Some(i);
+            } else if sp2.is_none() {
+                sp2 = Some(i);
+            } else {
+                return None;
+            }
+        }
+        i += 1;
+    }
+
+    let first_sp = sp1?;
+    let second_sp = sp2?;
+    let method = &buf[..first_sp];
+    let target = &buf[first_sp + 1..second_sp];
+    let version = &buf[second_sp + 1..];
+
+    if method.is_empty() || method.len() > MAX_METHOD_BYTES {
+        return None;
+    }
+    let mut m = 0usize;
+    while m < method.len() {
+        if !is_tchar(method[m]) {
+            return None;
+        }
+        m += 1;
+    }
+
+    if target.is_empty() || target.len() > MAX_TARGET_BYTES || target[0] != b'/' {
+        return None;
+    }
+    let mut t = 0usize;
+    while t < target.len() {
+        let b = target[t];
+        if !is_vchar(b) || b == b'#' || b == b'\\' {
+            return None;
+        }
+        t += 1;
+    }
+
+    let version_minor = if version == b"HTTP/1.1" {
+        1u8
+    } else if version == b"HTTP/1.0" {
+        0u8
+    } else {
+        return None;
+    };
+
+    Some(RequestLine {
+        method,
+        target,
+        version_minor,
+    })
+}
+
+/// Milli-token bucket preserving `tokens_milli <= capacity_milli` (and `tokens <= capacity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenBucket {
+    capacity_milli: u64,
+    tokens_milli: u64,
+    rate_per_sec: u64,
+    last_ms: u64,
+}
+
+impl TokenBucket {
+    /// Creates a full token bucket with the given whole-token capacity and refill rate (tokens/sec).
+    pub fn new(capacity: u64, rate_per_sec: u64, initial_ms: u64) -> Self {
+        let capacity_milli = capacity.saturating_mul(TOKEN_SCALE);
+        Self {
+            capacity_milli,
+            tokens_milli: capacity_milli,
+            rate_per_sec,
+            last_ms: initial_ms,
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> u64 {
+        self.capacity_milli / TOKEN_SCALE
+    }
+
+    #[inline]
+    pub fn tokens(&self) -> u64 {
+        self.tokens_milli / TOKEN_SCALE
+    }
+
+    #[inline]
+    pub fn capacity_milli(&self) -> u64 {
+        self.capacity_milli
+    }
+
+    #[inline]
+    pub fn tokens_milli(&self) -> u64 {
+        self.tokens_milli
+    }
+
+    #[inline]
+    pub fn last_ms(&self) -> u64 {
+        self.last_ms
+    }
+
+    /// Refills tokens proportionally to elapsed milliseconds, strictly bounded by `capacity_milli`.
+    /// 1 token == 1000 milli-tokens, so `rate_per_sec` tokens/sec == `rate_per_sec` milli-tokens/ms.
+    pub fn refill(&mut self, now_ms: u64) {
+        if now_ms <= self.last_ms {
+            return;
+        }
+        let elapsed_ms = now_ms - self.last_ms;
+        let added = elapsed_ms.saturating_mul(self.rate_per_sec);
+        let sum = self.tokens_milli.saturating_add(added);
+        self.tokens_milli = if sum > self.capacity_milli {
+            self.capacity_milli
+        } else {
+            sum
+        };
+        self.last_ms = now_ms;
+    }
+
+    /// Refills to `now_ms`, then atomically takes `amount` whole tokens if available.
+    /// Preserves `tokens_milli <= capacity_milli` and never underflows.
+    pub fn try_take(&mut self, amount: u64, now_ms: u64) -> bool {
+        self.refill(now_ms);
+        let cost = match amount.checked_mul(TOKEN_SCALE) {
+            Some(c) => c,
+            None => return false,
+        };
+        if self.tokens_milli < cost {
+            return false;
+        }
+        self.tokens_milli -= cost;
+        true
+    }
+}
+
+/// Deterministic L7 weighted backend router over a slice of relative backend weights.
+/// Returns `None` if `weights` is empty or the total weight is zero.
+pub fn select_backend(weights: &[u32], hash: u64) -> Option<usize> {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < weights.len() {
+        total = total.saturating_add(weights[i] as u64);
+        i += 1;
+    }
+    if total == 0 {
+        return None;
+    }
+    let target = hash % total;
+    let mut acc = 0u64;
+    let mut j = 0usize;
+    while j < weights.len() {
+        let w = weights[j] as u64;
+        if w > 0 {
+            let next = acc.saturating_add(w);
+            if target < next {
+                return Some(j);
+            }
+            acc = next;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Exact MessagePack binary header length (`bin8` = 2, `bin16` = 3, `bin32` = 5).
+#[inline]
+pub fn msgpack_bin_header_len(payload_len: usize) -> usize {
+    if payload_len <= 0xFF {
+        2
+    } else if payload_len <= 0xFFFF {
+        3
+    } else {
+        5
+    }
+}
+
+/// Exact MessagePack string header length (`fixstr` = 1, `str8` = 2, `str16` = 3, `str32` = 5).
+#[inline]
+pub fn msgpack_str_header_len(payload_len: usize) -> usize {
+    if payload_len <= 31 {
+        1
+    } else if payload_len <= 0xFF {
+        2
+    } else if payload_len <= 0xFFFF {
+        3
+    } else {
+        5
+    }
+}
+
+/// Exact MessagePack unsigned integer encoding width (`1`, `2`, `3`, `5`, or `9` bytes).
+#[inline]
+pub fn msgpack_u64_len(v: u64) -> usize {
+    if v <= 0x7F {
+        1
+    } else if v <= 0xFF {
+        2
+    } else if v <= 0xFFFF {
+        3
+    } else if v <= 0xFFFF_FFFF {
+        5
+    } else {
+        9
+    }
+}
+
+/// Constant-time byte-slice equality comparison extracted from `blindcall-rs`.
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < a.len() {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Room identifier validation (`1..=64` ASCII `[A-Za-z0-9_-]`) from `blindcall-rs`.
+#[inline]
+pub fn is_valid_room_id(room_id: &[u8]) -> bool {
+    if room_id.is_empty() || room_id.len() > 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < room_id.len() {
+        let c = room_id[i];
+        let ok = c.is_ascii_alphanumeric() || c == b'-' || c == b'_';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

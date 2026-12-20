@@ -7,6 +7,7 @@ repository = "https://github.com/blindlabs-ai/zero-proxy"
 description = "Zero-dependency, zero-spill HTTP/1.1 + TLS 1.3 + ACME v2 reverse proxy, hybrid PQ channel binding, and pure-Rust XDP/eBPF packet filter"
 
 [dependencies]
+proxy_core = { path = "crates/proxy_core" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
